@@ -1,10 +1,25 @@
 
-"""Store original GOAL API responses for local diagnostics."""
+"""Store original GOAL API responses for local diagnostics and reuse."""
 
+import json
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from data_manager import get_connection, to_json
-from datetime import datetime, timezone
+
+
+def _ensure_table(connection):
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS raw_api_responses (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            fixture_id TEXT NOT NULL,
+            period TEXT NOT NULL,
+            source TEXT NOT NULL,
+            raw_json TEXT NOT NULL,
+            captured_at TEXT NOT NULL,
+            UNIQUE (fixture_id, period, source)
+        )
+    """)
 
 
 def save_raw_api_response(
@@ -13,8 +28,6 @@ def save_raw_api_response(
     source: str,
     raw_data: Any,
 ) -> None:
-    """Save or update an original statistics/events API response."""
-
     if not fixture_id:
         raise ValueError("fixture_id is required.")
 
@@ -27,25 +40,11 @@ def save_raw_api_response(
     captured_at = datetime.now(timezone.utc).isoformat()
 
     with get_connection() as connection:
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS raw_api_responses (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                fixture_id TEXT NOT NULL,
-                period TEXT NOT NULL,
-                source TEXT NOT NULL,
-                raw_json TEXT NOT NULL,
-                captured_at TEXT NOT NULL,
-                UNIQUE (fixture_id, period, source)
-            )
-        """)
+        _ensure_table(connection)
 
         connection.execute("""
             INSERT INTO raw_api_responses (
-                fixture_id,
-                period,
-                source,
-                raw_json,
-                captured_at
+                fixture_id, period, source, raw_json, captured_at
             )
             VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(fixture_id, period, source) DO UPDATE SET
@@ -62,31 +61,45 @@ def save_raw_api_response(
         connection.commit()
 
 
+def get_raw_api_response(
+    fixture_id: str,
+    period: str,
+    source: str,
+) -> Optional[Any]:
+    """Return a previously saved response, or None if not cached."""
+
+    with get_connection() as connection:
+        _ensure_table(connection)
+
+        row = connection.execute("""
+            SELECT raw_json
+            FROM raw_api_responses
+            WHERE fixture_id = ?
+              AND period = ?
+              AND source = ?
+        """, (str(fixture_id), period, source)).fetchone()
+
+    if row is None:
+        return None
+
+    try:
+        return json.loads(row["raw_json"])
+    except (TypeError, json.JSONDecodeError):
+        return None
+
+
 def get_raw_api_responses(
     fixture_id: str,
     period: Optional[str] = None,
 ) -> list[dict]:
-    """Retrieve preserved API responses for a fixture."""
-
     with get_connection() as connection:
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS raw_api_responses (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                fixture_id TEXT NOT NULL,
-                period TEXT NOT NULL,
-                source TEXT NOT NULL,
-                raw_json TEXT NOT NULL,
-                captured_at TEXT NOT NULL,
-                UNIQUE (fixture_id, period, source)
-            )
-        """)
+        _ensure_table(connection)
 
         if period:
             rows = connection.execute("""
                 SELECT *
                 FROM raw_api_responses
-                WHERE fixture_id = ?
-                AND period = ?
+                WHERE fixture_id = ? AND period = ?
                 ORDER BY source
             """, (str(fixture_id), period)).fetchall()
         else:
