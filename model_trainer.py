@@ -308,4 +308,4 @@ def get_model_summary(
         "markets_trained": trained,
         "markets_without_enough_data": insufficient,
         "markets_beating_baseline": beating_baseline,
-    }
+        }
