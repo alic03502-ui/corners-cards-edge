@@ -1,22 +1,14 @@
 
-"""Collect and store corners and yellow-card statistics.
+"""Collect corners and yellow cards, reusing cached API responses."""
 
-Statistics endpoint is the primary source for both corners and
-yellow cards. The events endpoint is used only as a fallback
-when yellow-card statistics are absent.
-
-The match-wide events response is fetched at most once per fixture
-and reused for full-match and first-half extraction.
-
-Missing values remain None.
-Original API responses are preserved for local diagnostics.
-"""
-
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from api_client import GoalAPIError
 from data_manager import save_statistics
-from raw_response_store import save_raw_api_response
+from raw_response_store import (
+    get_raw_api_response,
+    save_raw_api_response,
+)
 from data_processor import (
     count_yellow_cards,
     extract_statistics,
@@ -25,8 +17,6 @@ from data_processor import (
 
 
 class StatisticsCollector:
-    """Collect match statistics and save them to SQLite."""
-
     PERIODS = {
         "full": "full",
         "first_half": "1half",
@@ -40,14 +30,8 @@ class StatisticsCollector:
         payload: Any,
         period: str,
     ) -> List[Dict[str, Any]]:
-        """Extract corners and yellow cards without duplicates."""
-
-        extracted = extract_statistics(
-            payload,
-            period=period,
-        )
-
-        unique_records = {}
+        extracted = extract_statistics(payload, period=period)
+        unique = {}
 
         for item in extracted:
             metric = item.get("name")
@@ -61,45 +45,33 @@ class StatisticsCollector:
                 "away": item.get("away"),
             }
 
-            existing = unique_records.get(metric)
+            previous = unique.get(metric)
 
-            if existing is None:
-                unique_records[metric] = record
-
-            elif (
-                existing.get("home") is None
-                or existing.get("away") is None
-            ) and (
-                record.get("home") is not None
-                and record.get("away") is not None
+            if previous is None or (
+                (
+                    previous.get("home") is None
+                    or previous.get("away") is None
+                )
+                and record["home"] is not None
+                and record["away"] is not None
             ):
-                unique_records[metric] = record
+                unique[metric] = record
 
-        return list(unique_records.values())
+        return list(unique.values())
 
     @staticmethod
     def _extract_card_records(
         events_payload: Any,
         period: str,
     ) -> List[Dict[str, Any]]:
-        """Fallback: count explicitly identified yellow-card events."""
+        identified = extract_yellow_cards_from_events(events_payload)
 
-        identified_cards = extract_yellow_cards_from_events(
-            events_payload
-        )
-
-        if not identified_cards:
+        if not identified:
             return []
 
-        counts = count_yellow_cards(
-            events_payload,
-            period=period,
-        )
+        counts = count_yellow_cards(events_payload, period=period)
 
-        if (
-            counts["home"] is None
-            or counts["away"] is None
-        ):
+        if counts["home"] is None or counts["away"] is None:
             return []
 
         return [{
@@ -108,21 +80,58 @@ class StatisticsCollector:
             "away": counts["away"],
         }]
 
+    def _get_statistics_payload(
+        self,
+        fixture_id: str,
+        period: str,
+    ):
+        cached = get_raw_api_response(
+            fixture_id, period, "statistics"
+        )
+
+        if cached is not None:
+            return cached, True
+
+        payload = self.api.get_fixture_statistics(
+            fixture_id,
+            half=self.PERIODS[period],
+        )
+
+        save_raw_api_response(
+            fixture_id, period, "statistics", payload
+        )
+
+        return payload, False
+
+    def _get_events_payload(self, fixture_id: str):
+        cached = get_raw_api_response(
+            fixture_id, "full", "events"
+        )
+
+        if cached is not None:
+            return cached, True
+
+        payload = self.api.get_fixture_events(fixture_id)
+
+        save_raw_api_response(
+            fixture_id, "full", "events", payload
+        )
+
+        return payload, False
+
     def collect_period(
         self,
         fixture_id: str,
         period: str,
-        events_cache: Optional[Dict[str, Any]] = None,
+        events_cache: Dict[str, Any],
     ) -> Dict[str, Any]:
-        """Collect one period, optionally reusing a fixture events response."""
 
         report = {
             "fixture_id": str(fixture_id),
             "period": period,
             "statistics_received": False,
-            "raw_statistics_saved": False,
-            "raw_events_saved": False,
-            "events_response_reused": False,
+            "statistics_cache_used": False,
+            "events_cache_used": False,
             "corners_saved": False,
             "yellow_cards_saved": False,
             "events_fallback_used": False,
@@ -130,42 +139,21 @@ class StatisticsCollector:
         }
 
         if period not in self.PERIODS:
-            report["errors"].append(
-                f"Unsupported period: {period}"
-            )
+            report["errors"].append(f"Unsupported period: {period}")
             return report
 
-        if events_cache is None:
-            events_cache = {
-                "attempted": False,
-                "payload": None,
-                "error": None,
-            }
-
-        api_half = self.PERIODS[period]
         statistic_records = []
 
-        # 1. Retrieve statistics and preserve the original response.
         try:
-            statistics_payload = self.api.get_fixture_statistics(
-                fixture_id,
-                half=api_half,
+            payload, cache_used = self._get_statistics_payload(
+                str(fixture_id), period
             )
 
             report["statistics_received"] = True
-
-            save_raw_api_response(
-                fixture_id=str(fixture_id),
-                period=period,
-                source="statistics",
-                raw_data=statistics_payload,
-            )
-
-            report["raw_statistics_saved"] = True
+            report["statistics_cache_used"] = cache_used
 
             statistic_records = self._extract_statistic_records(
-                statistics_payload,
-                period,
+                payload, period
             )
 
             if statistic_records:
@@ -175,83 +163,40 @@ class StatisticsCollector:
                     statistics=statistic_records,
                 )
 
-                saved_metrics = {
-                    item["name"] for item in statistic_records
-                }
-
-                report["corners_saved"] = (
-                    "corners" in saved_metrics
-                )
-
-                report["yellow_cards_saved"] = (
-                    "yellow_cards" in saved_metrics
-                )
+                saved = {item["name"] for item in statistic_records}
+                report["corners_saved"] = "corners" in saved
+                report["yellow_cards_saved"] = "yellow_cards" in saved
 
         except GoalAPIError as exc:
-            report["errors"].append(
-                f"Statistics API error: {exc}"
-            )
-
+            report["errors"].append(f"Statistics API error: {exc}")
         except Exception as exc:
-            report["errors"].append(
-                f"Statistics processing/storage error: {exc}"
-            )
+            report["errors"].append(f"Statistics error: {exc}")
 
-        # 2. Use the match-wide events response only when needed.
-        has_yellow_card_statistic = any(
+        has_cards = any(
             item.get("name") == "yellow_cards"
             for item in statistic_records
         )
 
-        if not has_yellow_card_statistic:
+        if not has_cards:
             report["events_fallback_used"] = True
 
-            if not events_cache["attempted"]:
-                events_cache["attempted"] = True
-
-                try:
-                    events_payload = self.api.get_fixture_events(
-                        fixture_id
+            try:
+                if not events_cache.get("loaded"):
+                    events_payload, cache_used = self._get_events_payload(
+                        str(fixture_id)
                     )
-
                     events_cache["payload"] = events_payload
+                    events_cache["loaded"] = True
+                    events_cache["cache_used"] = cache_used
+                else:
+                    events_payload = events_cache.get("payload")
+                    cache_used = events_cache.get("cache_used", False)
 
-                    # Store the match-wide feed once under "full".
-                    save_raw_api_response(
-                        fixture_id=str(fixture_id),
-                        period="full",
-                        source="events",
-                        raw_data=events_payload,
-                    )
+                report["events_cache_used"] = cache_used
 
-                    report["raw_events_saved"] = True
-
-                except GoalAPIError as exc:
-                    events_cache["error"] = str(exc)
-
-                    report["errors"].append(
-                        f"Events API error: {exc}"
-                    )
-
-                except Exception as exc:
-                    events_cache["error"] = str(exc)
-
-                    report["errors"].append(
-                        f"Events processing/storage error: {exc}"
-                    )
-
-            else:
-                report["events_response_reused"] = (
-                    events_cache["payload"] is not None
-                )
-
-            events_payload = events_cache["payload"]
-
-            if events_payload is not None:
-                try:
+                if events_payload is not None:
                     card_records = self._extract_card_records(
-                        events_payload,
-                        period,
+                        events_payload, period
                     )
 
                     if card_records:
@@ -260,22 +205,16 @@ class StatisticsCollector:
                             period=period,
                             statistics=card_records,
                         )
-
                         report["yellow_cards_saved"] = True
 
-                except Exception as exc:
-                    report["errors"].append(
-                        f"Events processing/storage error: {exc}"
-                    )
+            except GoalAPIError as exc:
+                report["errors"].append(f"Events API error: {exc}")
+            except Exception as exc:
+                report["errors"].append(f"Events error: {exc}")
 
         return report
 
-    def collect_fixture(
-        self,
-        fixture_id: str,
-    ) -> Dict[str, Any]:
-        """Collect full-match and first-half statistics."""
-
+    def collect_fixture(self, fixture_id: str) -> Dict[str, Any]:
         if not fixture_id:
             return {
                 "success": False,
@@ -284,6 +223,7 @@ class StatisticsCollector:
                 "errors": ["fixture_id is required."],
             }
 
+        events_cache = {"loaded": False, "payload": None}
         report = {
             "success": True,
             "fixture_id": str(fixture_id),
@@ -291,64 +231,13 @@ class StatisticsCollector:
             "errors": [],
         }
 
-        # Share one events response between both periods.
-        events_cache = {
-            "attempted": False,
-            "payload": None,
-            "error": None,
-        }
-
         for period in ("full", "first_half"):
             result = self.collect_period(
-                fixture_id=str(fixture_id),
-                period=period,
-                events_cache=events_cache,
+                str(fixture_id), period, events_cache
             )
-
             report["periods"][period] = result
+            report["errors"].extend(result["errors"])
 
-            if result["errors"]:
-                report["errors"].extend(
-                    result["errors"]
-                )
-
-        report["success"] = len(report["errors"]) == 0
-
+        report["success"] = not report["errors"]
         return report
-
-
-def format_collection_report(
-    report: Dict[str, Any],
-) -> str:
-    """Format a readable collection report."""
-
-    lines = [
-        "Statistics Collection Report",
-        "----------------------------",
-        f"Fixture ID: {report.get('fixture_id')}",
-        f"Successful: {report.get('success', False)}",
-    ]
-
-    for period, result in report.get("periods", {}).items():
-        lines.extend([
-            "",
-            f"{period.replace('_', ' ').title()}:",
-            f"  Statistics received: {result.get('statistics_received')}",
-            f"  Raw statistics saved: {result.get('raw_statistics_saved')}",
-            f"  Raw events saved: {result.get('raw_events_saved')}",
-            f"  Events response reused: {result.get('events_response_reused')}",
-            f"  Corners saved: {result.get('corners_saved')}",
-            f"  Yellow cards saved: {result.get('yellow_cards_saved')}",
-            f"  Events fallback used: {result.get('events_fallback_used')}",
-        ])
-
-    errors = report.get("errors", [])
-
-    if errors:
-        lines.extend(["", "Errors:"])
-
-        for error in errors:
-            lines.append(f"- {error}")
-
-    return "\n".join(lines)
     
