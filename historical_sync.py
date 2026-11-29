@@ -1,100 +1,61 @@
 
-"""Coordinate historical match and statistics collection.
-
-No API requests happen when this module is imported.
-Requests happen only when sync_historical_data() is called.
-"""
+"""Historical collection with independent targets for all 12 markets."""
 
 from typing import Any, Dict
 
 from historical_importer import HistoricalImporter
 from statistics_collector import StatisticsCollector
-from data_manager import (
-    get_historical_matches,
-    get_match_statistics,
-)
+from data_manager import get_historical_matches
+from dataset_builder import build_historical_dataset
 
 
 COMPLETED_STATUSES = {
-    "finished",
-    "complete",
-    "completed",
-    "ft",
-    "full time",
-    "full_time",
-    "match finished",
-    "ended",
-    "after extra time",
-    "aet",
-    "penalties",
-    "pen",
+    "finished", "complete", "completed", "ft", "full time",
+    "full_time", "match finished", "ended", "after extra time",
+    "aet", "penalties", "pen",
 }
 
-REQUIRED_STATISTICS = {
-    ("full", "corners"),
-    ("full", "yellow_cards"),
-    ("first_half", "corners"),
-    ("first_half", "yellow_cards"),
-}
+TARGET_FIELDS = [
+    f"{metric}_{period}_{side}"
+    for metric in ("corners", "yellow_cards")
+    for period in ("full", "first_half")
+    for side in ("total", "home", "away")
+]
 
 
 def _is_completed(match: Dict[str, Any]) -> bool:
-    """Return True only for recognized completed statuses."""
-
-    status = str(match.get("status") or "").strip().lower()
-    return status in COMPLETED_STATUSES
+    return str(match.get("status") or "").strip().lower() in COMPLETED_STATUSES
 
 
-def _date_in_range(
-    match_date: Any,
-    date_from: str,
-    date_to: str,
-) -> bool:
-    """Check whether a stored match date falls in the requested range."""
-
+def _date_in_range(match_date, date_from, date_to) -> bool:
     if not match_date:
         return False
-
-    match_day = str(match_date)[:10]
-    return date_from <= match_day <= date_to
-
-
-def _has_complete_statistics(fixture_id: str) -> bool:
-    """Check whether all four required statistic records already exist."""
-
-    records = get_match_statistics(str(fixture_id))
-
-    available = set()
-
-    for record in records:
-        period = record.get("period")
-        metric = record.get("metric_name")
-
-        # A record is complete only when both team values are present.
-        if (
-            record.get("home_value") is not None
-            and record.get("away_value") is not None
-        ):
-            available.add((period, metric))
-
-    return REQUIRED_STATISTICS.issubset(available)
+    day = str(match_date)[:10]
+    return date_from <= day <= date_to
 
 
-def _fixture_is_complete(collection_report: Dict[str, Any]) -> bool:
-    """Check whether collection returned all four required statistics."""
+def _market_counts(matches, dataset_by_id):
+    counts = {field: 0 for field in TARGET_FIELDS}
 
-    periods = collection_report.get("periods", {})
+    for match in matches:
+        fixture_id = str(match["fixture_id"])
+        row = dataset_by_id.get(fixture_id)
 
-    for period in ("full", "first_half"):
-        result = periods.get(period, {})
+        if not row:
+            continue
 
-        if not result.get("corners_saved"):
-            return False
+        for field in TARGET_FIELDS:
+            if row.get(field) is not None:
+                counts[field] += 1
 
-        if not result.get("yellow_cards_saved"):
-            return False
+    return counts
 
-    return True
+
+def _all_targets_reached(counts, target_per_market):
+    return all(
+        counts[field] >= target_per_market
+        for field in TARGET_FIELDS
+    )
 
 
 def sync_historical_data(
@@ -102,22 +63,10 @@ def sync_historical_data(
     date_from: str,
     date_to: str,
     page_size: int = 100,
-    max_pages: int = 20,
-    max_fixtures: int = 100,
-    max_inspect_fixtures: int = 150,
+    max_pages: int = 6,
+    target_per_market: int = 150,
+    max_inspect_fixtures: int = 600,
 ) -> Dict[str, Any]:
-    """Find and collect up to max_fixtures complete historical matches.
-
-    A complete match must have:
-    - Full-match corners
-    - Full-match yellow cards
-    - First-half corners
-    - First-half yellow cards
-
-    The inspection limit protects API usage. If fewer than the target
-    number of complete matches are found within that limit, the function
-    reports the actual number found.
-    """
 
     report = {
         "success": False,
@@ -126,238 +75,148 @@ def sync_historical_data(
         "date_to": date_to,
         "import_report": None,
         "fixtures_found": 0,
-        "fixtures_checked": 0,
         "fixtures_inspected": 0,
         "fixtures_processed": 0,
-        "fixtures_complete": 0,
-        "fixtures_incomplete": 0,
         "fixtures_skipped": 0,
-        "inspection_limit": max_inspect_fixtures,
-        "corners_saved": 0,
-        "yellow_cards_saved": 0,
+        "target_per_market": target_per_market,
+        "market_counts": {},
         "errors": [],
     }
 
-    # Validate input before making requests.
-    if not date_from or not date_to:
-        report["errors"].append(
-            "Both date_from and date_to are required."
-        )
+    if not date_from or not date_to or date_from > date_to:
+        report["errors"].append("Please provide a valid date range.")
         return report
 
-    if date_from > date_to:
-        report["errors"].append(
-            "date_from cannot be later than date_to."
-        )
+    if min(page_size, max_pages, target_per_market, max_inspect_fixtures) < 1:
+        report["errors"].append("All limits must be positive.")
         return report
 
-    if (
-        page_size < 1
-        or max_pages < 1
-        or max_fixtures < 1
-        or max_inspect_fixtures < 1
-    ):
-        report["errors"].append(
-            "All limits must be positive."
-        )
-        return report
-
-    # Step 1: Import historical results.
+    # Import a smaller initial batch of fixture records.
     importer = HistoricalImporter(api_client)
-
     import_report = importer.import_results(
         date_from=date_from,
         date_to=date_to,
         page_size=page_size,
         max_pages=max_pages,
     )
-
     report["import_report"] = import_report
 
     if import_report.get("errors"):
         report["errors"].extend(import_report["errors"])
 
-    # Step 2: Read stored matches in the requested date range.
     stored_matches = get_historical_matches(limit=10000)
 
-    eligible_matches = [
-        match
-        for match in stored_matches
+    eligible = [
+        match for match in stored_matches
         if _is_completed(match)
-        and _date_in_range(
-            match.get("match_date"),
-            date_from,
-            date_to,
-        )
+        and _date_in_range(match.get("match_date"), date_from, date_to)
         and match.get("fixture_id")
     ]
 
-    report["fixtures_found"] = len(eligible_matches)
+    # Oldest-first means historical form is built from older matches first.
+    eligible.sort(key=lambda item: str(item.get("match_date") or ""))
 
-    # Step 3: Prioritize fixtures already complete in the database.
-    known_complete = []
-    candidates_to_inspect = []
+    report["fixtures_found"] = len(eligible)
 
-    for match in eligible_matches:
+    dataset = build_historical_dataset()
+    dataset_by_id = {
+        str(row["fixture_id"]): row
+        for row in dataset
+    }
+
+    counts = _market_counts(eligible, dataset_by_id)
+    collector = StatisticsCollector(api_client)
+
+    inspected_ids = set()
+
+    for match in eligible:
+        if _all_targets_reached(counts, target_per_market):
+            break
+
+        if report["fixtures_inspected"] >= max_inspect_fixtures:
+            break
+
         fixture_id = str(match["fixture_id"])
 
+        # Skip a fixture only if every target is already present.
+        row = dataset_by_id.get(fixture_id, {})
+        missing_any_target = any(
+            row.get(field) is None for field in TARGET_FIELDS
+        )
+
+        if not missing_any_target:
+            continue
+
+        inspected_ids.add(fixture_id)
+        report["fixtures_inspected"] += 1
+
         try:
-            if _has_complete_statistics(fixture_id):
-                known_complete.append(match)
-            else:
-                candidates_to_inspect.append(match)
+            collection = collector.collect_fixture(fixture_id)
+            report["fixtures_processed"] += 1
+
+            if collection.get("errors"):
+                report["errors"].extend(
+                    f"Fixture {fixture_id}: {error}"
+                    for error in collection["errors"]
+                )
+
+            # Refresh this fixture's saved values for all markets.
+            refreshed = build_historical_dataset()
+            dataset_by_id = {
+                str(item["fixture_id"]): item
+                for item in refreshed
+            }
+            counts = _market_counts(eligible, dataset_by_id)
 
         except Exception as exc:
-            report["errors"].append(
-                f"Could not inspect stored statistics for "
-                f"{fixture_id}: {exc}"
-            )
-            candidates_to_inspect.append(match)
+            report["errors"].append(f"Fixture {fixture_id}: {exc}")
 
-    # Oldest-first ordering is retained within each priority group.
-    sort_key = lambda match: str(match.get("match_date") or "")
-
-    known_complete.sort(key=sort_key)
-    candidates_to_inspect.sort(key=sort_key)
-
-    report["fixtures_complete"] = min(
-        len(known_complete),
-        max_fixtures,
+    report["market_counts"] = counts
+    report["target_reached"] = _all_targets_reached(
+        counts, target_per_market
     )
-
-    report["fixtures_checked"] = report["fixtures_complete"]
-
-    # If existing complete matches already meet the target,
-    # no statistics API calls are needed.
-    if report["fixtures_complete"] >= max_fixtures:
-        report["target_reached"] = True
-
-    else:
-        collector = StatisticsCollector(api_client)
-
-        remaining_needed = (
-            max_fixtures - report["fixtures_complete"]
-        )
-
-        inspected = 0
-
-        for match in candidates_to_inspect:
-
-            if remaining_needed <= 0:
-                break
-
-            if inspected >= max_inspect_fixtures:
-                break
-
-            fixture_id = str(match["fixture_id"])
-
-            inspected += 1
-            report["fixtures_inspected"] += 1
-            report["fixtures_checked"] += 1
-
-            try:
-                collection_report = collector.collect_fixture(
-                    fixture_id
-                )
-
-                report["fixtures_processed"] += 1
-
-                for period_result in collection_report.get(
-                    "periods", {}
-                ).values():
-
-                    if period_result.get("corners_saved"):
-                        report["corners_saved"] += 1
-
-                    if period_result.get("yellow_cards_saved"):
-                        report["yellow_cards_saved"] += 1
-
-                if collection_report.get("errors"):
-                    report["errors"].extend([
-                        f"Fixture {fixture_id}: {error}"
-                        for error in collection_report["errors"]
-                    ])
-
-                # Verify the actual saved database records.
-                if _has_complete_statistics(fixture_id):
-                    report["fixtures_complete"] += 1
-                    remaining_needed -= 1
-                else:
-                    report["fixtures_incomplete"] += 1
-
-            except Exception as exc:
-                report["fixtures_incomplete"] += 1
-                report["errors"].append(
-                    f"Fixture {fixture_id}: {exc}"
-                )
-
-        report["target_reached"] = (
-            report["fixtures_complete"] >= max_fixtures
-        )
 
     report["fixtures_skipped"] = max(
         0,
-        report["fixtures_found"] - report["fixtures_checked"],
+        len(eligible) - report["fixtures_inspected"],
     )
 
-    # Success means the sync ran without errors.
-    # target_reached separately confirms whether the requested
-    # number of complete matches was actually found.
-    report["success"] = len(report["errors"]) == 0
-
+    report["success"] = not report["errors"]
     return report
 
 
-def format_sync_report(
-    report: Dict[str, Any],
-) -> str:
-    """Format the historical synchronization report."""
-
+def format_sync_report(report: Dict[str, Any]) -> str:
     lines = [
-        "Historical Synchronization Report",
-        "---------------------------------",
-        f"Date range: {report.get('date_from')} "
-        f"to {report.get('date_to')}",
-        f"Eligible completed fixtures: "
-        f"{report.get('fixtures_found', 0)}",
-        f"Fixtures checked: {report.get('fixtures_checked', 0)}",
-        f"Fixtures inspected through API: "
-        f"{report.get('fixtures_inspected', 0)}",
-        f"Fixtures processed through API: "
-        f"{report.get('fixtures_processed', 0)}",
-        f"Complete fixtures found: "
-        f"{report.get('fixtures_complete', 0)}",
-        f"Incomplete fixtures: "
-        f"{report.get('fixtures_incomplete', 0)}",
-        f"Fixtures not checked: "
-        f"{report.get('fixtures_skipped', 0)}",
-        f"Inspection limit: "
-        f"{report.get('inspection_limit', 0)}",
-        f"Target of 100 complete fixtures reached: "
-        f"{report.get('target_reached', False)}",
-        f"Statistics records saved for corners: "
-        f"{report.get('corners_saved', 0)}",
-        f"Statistics records saved for yellow cards: "
-        f"{report.get('yellow_cards_saved', 0)}",
-        f"Sync completed without errors: "
-        f"{report.get('success', False)}",
+        "Historical Statistics Collection Report",
+        "---------------------------------------",
+        f"Date range: {report.get('date_from')} to {report.get('date_to')}",
+        f"Eligible completed fixtures: {report.get('fixtures_found', 0)}",
+        f"Fixtures inspected: {report.get('fixtures_inspected', 0)}",
+        f"Fixtures processed: {report.get('fixtures_processed', 0)}",
+        f"Fixtures not inspected: {report.get('fixtures_skipped', 0)}",
+        f"Target per market: {report.get('target_per_market', 0)}",
+        f"All market targets reached: {report.get('target_reached', False)}",
+        "",
+        "Usable records by market:",
     ]
 
-    import_report = report.get("import_report") or {}
+    for field in TARGET_FIELDS:
+        count = report.get("market_counts", {}).get(field, 0)
+        target = report.get("target_per_market", 0)
+        lines.append(f"  {field}: {count}/{target}")
 
+    imported = report.get("import_report") or {}
     lines.extend([
         "",
-        "Historical import:",
-        f"  Matches saved: {import_report.get('matches_saved', 0)}",
-        f"  Records received: {import_report.get('records_received', 0)}",
+        "Fixture import:",
+        f"  Pages requested: {imported.get('pages_requested', 0)}",
+        f"  Records received: {imported.get('records_received', 0)}",
+        f"  Matches saved: {imported.get('matches_saved', 0)}",
+        f"Sync completed without errors: {report.get('success', False)}",
     ])
 
-    errors = report.get("errors", [])
-
-    if errors:
+    if report.get("errors"):
         lines.extend(["", "Errors:"])
-
-        for error in errors:
-            lines.append(f"- {error}")
+        lines.extend(f"- {error}" for error in report["errors"])
 
     return "\n".join(lines)
