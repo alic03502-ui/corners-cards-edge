@@ -1,4 +1,3 @@
-
 import streamlit as st
 from datetime import date, timedelta
 
@@ -708,8 +707,6 @@ with data_tab:
 
     st.subheader("Data and model status")
 
-    # DATABASE OVERVIEW
-
     database_summary = get_database_summary()
 
     col1, col2, col3 = st.columns(3)
@@ -730,8 +727,6 @@ with data_tab:
     )
 
     st.divider()
-
-    # API STATUS
 
     st.subheader("API connection")
 
@@ -778,7 +773,8 @@ with data_tab:
         sync_end = None
 
     st.caption(
-        "Collection target: up to 150 usable records for each of the 12 markets. The app will inspect up to 600 completed fixtures and reuse cached API responses."
+        "Collection target: up to 150 usable records for each of the 12 markets. "
+        "The app will inspect up to 600 completed fixtures and reuse cached API responses."
     )
 
     if st.button(
@@ -796,7 +792,7 @@ with data_tab:
         st.session_state.sync_error = None
         st.session_state.sync_report = None
 
-                try:
+        try:
             with st.spinner(
                 "Importing matches and collecting statistics..."
             ):
