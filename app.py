@@ -3,13 +3,13 @@ import streamlit as st
 from datetime import date, timedelta
 
 from api_client import client_from_streamlit_secrets
-from data_manager import get_database_summary
+from data_manager import (
+    get_database_summary,
+    get_historical_matches,
+)
 from dataset_builder import get_dataset_summary
 from model_trainer import train_models, get_model_summary
-from historical_sync import (
-    sync_historical_data,
-    format_sync_report,
-)
+from historical_sync import sync_historical_data, format_sync_report
 
 
 # --------------------------------------------------
@@ -23,16 +23,8 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-
-# --------------------------------------------------
-# APP HEADER
-# --------------------------------------------------
-
 st.title("⚽ Corners & Cards Edge")
-
-st.caption(
-    "Football analysis for corner and yellow-card markets"
-)
+st.caption("Football analysis for corner and yellow-card markets")
 
 
 # --------------------------------------------------
@@ -46,32 +38,30 @@ try:
     client_from_streamlit_secrets()
     api_key_configured = True
 except Exception:
-    api_key_configured = False
+    pass
 
 
 # --------------------------------------------------
 # SESSION STATE
 # --------------------------------------------------
 
-if "training_result" not in st.session_state:
-    st.session_state.training_result = None
+defaults = {
+    "training_result": None,
+    "training_error": None,
+    "sync_report": None,
+    "sync_error": None,
+}
 
-if "training_error" not in st.session_state:
-    st.session_state.training_error = None
-
-if "sync_report" not in st.session_state:
-    st.session_state.sync_report = None
-
-if "sync_error" not in st.session_state:
-    st.session_state.sync_error = None
+for key, value in defaults.items():
+    if key not in st.session_state:
+        st.session_state[key] = value
 
 
 # --------------------------------------------------
-# SIDEBAR FILTERS
+# SIDEBAR
 # --------------------------------------------------
 
 with st.sidebar:
-
     st.header("Match filters")
 
     match_mode = st.radio(
@@ -96,49 +86,24 @@ with st.sidebar:
     )
 
     st.divider()
-
     st.caption("Data connection")
 
     if api_key_configured:
         st.success("GOAL API key configured")
-        st.caption("API connection has not been tested.")
     else:
-        st.info("GOAL API key not configured")
+        st.warning("GOAL API key not configured")
 
-    st.caption(
-        "API requests are only made when you explicitly "
-        "start a synchronization."
-    )
+    st.caption("API endpoints have not yet been tested.")
 
 
 # --------------------------------------------------
-# OVERVIEW
-# --------------------------------------------------
-
-col1, col2, col3 = st.columns(3)
-
-col1.metric("Market", market_family)
-
-col2.metric("Mode", match_mode)
-
-col3.metric(
-    "Selection",
-    f"{period} · {team_scope}",
-)
-
-st.divider()
-
-
-# --------------------------------------------------
-# HELPER: MARKET LABEL
+# MARKET LABEL
 # --------------------------------------------------
 
 def market_label(target):
-
     if target.startswith("yellow_cards_"):
         metric = "Yellow cards"
         remaining = target[len("yellow_cards_"):]
-
     else:
         metric = "Corners"
         remaining = target[len("corners_"):]
@@ -160,6 +125,46 @@ def market_label(target):
 
 
 # --------------------------------------------------
+# LOAD STORED MATCHES
+# --------------------------------------------------
+
+try:
+    stored_matches = get_historical_matches(limit=1000)
+except Exception as error:
+    stored_matches = []
+    st.error(f"Could not load stored matches: {error}")
+
+
+def fixture_label(fixture_id):
+    match = next(
+        (
+            item for item in stored_matches
+            if str(item.get("fixture_id")) == str(fixture_id)
+        ),
+        {},
+    )
+
+    home = match.get("home_team") or "Unknown home team"
+    away = match.get("away_team") or "Unknown away team"
+    match_date = match.get("match_date") or "Date unknown"
+
+    return f"{match_date} | {home} vs {away}"
+
+
+# --------------------------------------------------
+# OVERVIEW
+# --------------------------------------------------
+
+col1, col2, col3 = st.columns(3)
+
+col1.metric("Market", market_family)
+col2.metric("Mode", match_mode)
+col3.metric("Selection", f"{period} · {team_scope}")
+
+st.divider()
+
+
+# --------------------------------------------------
 # MAIN TABS
 # --------------------------------------------------
 
@@ -168,69 +173,180 @@ fixtures_tab, predictions_tab, data_tab = st.tabs(
 )
 
 
-# --------------------------------------------------
-# FIXTURES
-# --------------------------------------------------
+# ==================================================
+# FIXTURES TAB
+# ==================================================
 
 with fixtures_tab:
 
     st.subheader(f"{match_mode} fixtures")
 
+    st.write(
+        "Browse matches currently stored in your historical database."
+    )
+
     st.info(
-        "Fixtures will appear here after GOAL API "
-        "connection and data validation."
+        "Live and upcoming fixture retrieval will be connected "
+        "after we verify the GOAL API fixture endpoints."
     )
 
-    st.caption(
-        "API fixture retrieval is not enabled yet."
+    search_text = st.text_input(
+        "Search teams or competition",
+        placeholder="Enter a team or competition name...",
     )
 
+    filtered_matches = []
 
-# --------------------------------------------------
-# PREDICTIONS
-# --------------------------------------------------
+    for match in stored_matches:
+        searchable = " ".join([
+            str(match.get("home_team") or ""),
+            str(match.get("away_team") or ""),
+            str(match.get("league") or ""),
+            str(match.get("match_date") or ""),
+        ]).lower()
+
+        if search_text.lower() in searchable:
+            filtered_matches.append(match)
+
+    st.caption(f"Stored matches available: {len(filtered_matches)}")
+
+    if not filtered_matches:
+
+        st.warning(
+            "No stored matches found. Import historical data "
+            "in the Data & Models tab first."
+        )
+
+    else:
+
+        fixture_ids = [
+            str(match.get("fixture_id"))
+            for match in filtered_matches
+            if match.get("fixture_id") is not None
+        ]
+
+        selected_fixture_id = st.selectbox(
+            "Select a match",
+            options=fixture_ids,
+            format_func=fixture_label,
+            key="selected_fixture_id",
+        )
+
+        selected_fixture = next(
+            (
+                match for match in filtered_matches
+                if str(match.get("fixture_id")) == selected_fixture_id
+            ),
+            None,
+        )
+
+        if selected_fixture:
+
+            st.divider()
+            st.subheader("Selected match")
+
+            home_team = selected_fixture.get("home_team") or "Unknown"
+            away_team = selected_fixture.get("away_team") or "Unknown"
+
+            home_col, versus_col, away_col = st.columns([2, 1, 2])
+
+            with home_col:
+                st.markdown("**Home team**")
+                st.subheader(home_team)
+
+            with versus_col:
+                st.markdown(" ")
+                st.subheader("VS")
+
+            with away_col:
+                st.markdown("**Away team**")
+                st.subheader(away_team)
+
+            st.divider()
+
+            info1, info2, info3 = st.columns(3)
+
+            info1.metric(
+                "Date",
+                str(selected_fixture.get("match_date") or "Unknown"),
+            )
+
+            info2.metric(
+                "Competition",
+                str(selected_fixture.get("league") or "Unknown"),
+            )
+
+            info3.metric(
+                "Status",
+                str(selected_fixture.get("status") or "Unknown"),
+            )
+
+            with st.expander("Technical match information"):
+                st.write(
+                    "Fixture ID:",
+                    selected_fixture.get("fixture_id"),
+                )
+
+                st.write(
+                    "Season:",
+                    selected_fixture.get("season") or "Unknown",
+                )
+
+
+# ==================================================
+# PREDICTIONS TAB
+# ==================================================
 
 with predictions_tab:
 
     st.subheader("Market predictions")
 
     st.info(
-        "Expected-count predictions will appear here "
-        "after historical data is collected and models "
-        "are trained."
+        "The prediction engine is built, but predictions "
+        "are not yet connected to upcoming or live fixtures."
     )
 
-    st.caption(
-        "Prediction probabilities, fair odds, and live "
-        "predictions are not available yet."
+    st.write("The application is designed to cover 12 markets:")
+
+    market_list = [
+        "Full-match total corners",
+        "Full-match home corners",
+        "Full-match away corners",
+        "First-half total corners",
+        "First-half home corners",
+        "First-half away corners",
+        "Full-match total yellow cards",
+        "Full-match home yellow cards",
+        "Full-match away yellow cards",
+        "First-half total yellow cards",
+        "First-half home yellow cards",
+        "First-half away yellow cards",
+    ]
+
+    st.dataframe(
+        [{"Market": market} for market in market_list],
+        use_container_width=True,
+        hide_index=True,
     )
 
     if st.session_state.training_result is None:
-
         st.warning(
-            "Train the models in the Data & Models tab first."
+            "Train the models in Data & Models before generating predictions."
         )
-
     else:
-
-        reports = st.session_state.training_result.get(
-            "reports", {}
-        )
+        reports = st.session_state.training_result.get("reports", {})
 
         prediction_rows = []
 
         for target, report in reports.items():
-
             prediction_rows.append({
                 "Market": market_label(target),
                 "Model status": report.get("status"),
-                "Training rows": report.get(
-                    "training_rows", 0
-                ),
-                "Testing rows": report.get(
-                    "testing_rows", 0
-                ),
+                "Training rows": report.get("training_rows", 0),
+                "Testing rows": report.get("testing_rows", 0),
             })
+
+        st.subheader("Model availability")
 
         st.dataframe(
             prediction_rows,
@@ -239,17 +355,15 @@ with predictions_tab:
         )
 
 
-# --------------------------------------------------
-# DATA AND MODELS
-# --------------------------------------------------
+# ==================================================
+# DATA & MODELS TAB
+# ==================================================
 
 with data_tab:
 
     st.subheader("Data and model status")
 
-    # --------------------------------------------------
     # DATABASE OVERVIEW
-    # --------------------------------------------------
 
     database_summary = get_database_summary()
 
@@ -272,49 +386,36 @@ with data_tab:
 
     st.divider()
 
-    # --------------------------------------------------
     # API STATUS
-    # --------------------------------------------------
 
     st.subheader("API connection")
 
     if api_key_configured:
-
         st.success("GOAL API key is configured.")
-
     else:
-
-        st.warning(
-            "GOAL API key has not been configured."
-        )
+        st.warning("GOAL API key has not been configured.")
 
     st.caption(
-        "The API connection and endpoint coverage "
-        "have not been tested."
+        "API connection and endpoint coverage have not been tested."
     )
 
     st.divider()
 
-    # --------------------------------------------------
-    # HISTORICAL DATA SYNCHRONIZATION
-    # --------------------------------------------------
+    # HISTORICAL DATA SYNC
 
     st.subheader("Historical Data Sync")
 
     st.write(
-        "Import completed matches and collect their "
-        "full-match and first-half corner and yellow-card "
-        "statistics."
+        "Import completed matches and collect their full-match "
+        "and first-half corner and yellow-card statistics."
     )
 
     st.warning(
-        "GOAL API endpoints and response formats have "
-        "not yet been verified. Start with a limited "
-        "date range. Synchronization makes real API requests."
+        "Synchronization makes real API requests. "
+        "The endpoint formats have not yet been verified."
     )
 
     default_end = date.today()
-
     default_start = default_end - timedelta(days=30)
 
     selected_dates = st.date_input(
@@ -324,11 +425,8 @@ with data_tab:
     )
 
     if isinstance(selected_dates, (tuple, list)) and len(selected_dates) == 2:
-
         sync_start, sync_end = selected_dates
-
     else:
-
         sync_start = None
         sync_end = None
 
@@ -352,7 +450,6 @@ with data_tab:
         st.session_state.sync_report = None
 
         try:
-
             with st.spinner(
                 "Importing matches and collecting statistics..."
             ):
@@ -371,11 +468,9 @@ with data_tab:
                 st.session_state.sync_report = report
 
         except Exception as error:
-
             st.session_state.sync_error = str(error)
 
     if st.session_state.sync_error:
-
         st.error(
             "Historical synchronization failed: "
             + st.session_state.sync_error
@@ -386,13 +481,8 @@ with data_tab:
         report = st.session_state.sync_report
 
         if report.get("success"):
-
-            st.success(
-                "Historical synchronization completed."
-            )
-
+            st.success("Historical synchronization completed.")
         else:
-
             st.warning(
                 "Synchronization finished with errors "
                 "or incomplete results."
@@ -405,9 +495,7 @@ with data_tab:
 
     st.divider()
 
-    # --------------------------------------------------
     # HISTORICAL DATA COVERAGE
-    # --------------------------------------------------
 
     st.subheader("Historical data coverage")
 
@@ -421,7 +509,6 @@ with data_tab:
     coverage_rows = []
 
     for target, values in dataset_summary["targets"].items():
-
         coverage_rows.append({
             "Market": market_label(target),
             "Available records": values["available"],
@@ -436,9 +523,7 @@ with data_tab:
 
     st.divider()
 
-    # --------------------------------------------------
     # MODEL TRAINING
-    # --------------------------------------------------
 
     st.subheader("Model training")
 
@@ -449,8 +534,7 @@ with data_tab:
 
     st.warning(
         "Training uses only matches marked as completed. "
-        "Results depend on the quality and coverage of "
-        "the historical data."
+        "Results depend on historical data quality and coverage."
     )
 
     if st.button(
@@ -462,38 +546,26 @@ with data_tab:
         st.session_state.training_error = None
 
         try:
-
             with st.spinner(
                 "Building features and training models..."
             ):
-
                 st.session_state.training_result = train_models()
 
         except Exception as error:
-
             st.session_state.training_result = None
-
             st.session_state.training_error = str(error)
 
-    # --------------------------------------------------
-    # TRAINING ERRORS
-    # --------------------------------------------------
-
     if st.session_state.training_error:
-
         st.error(
             "Model training failed: "
             + st.session_state.training_error
         )
 
-    # --------------------------------------------------
     # TRAINING REPORT
-    # --------------------------------------------------
 
     if st.session_state.training_result is not None:
 
         result = st.session_state.training_result
-
         summary = get_model_summary(result)
 
         st.success("Training process completed.")
@@ -516,14 +588,11 @@ with data_tab:
         )
 
         st.divider()
-
         st.subheader("Market evaluation report")
 
         report_rows = []
 
-        for target, report in result.get(
-            "reports", {}
-        ).items():
+        for target, report in result.get("reports", {}).items():
 
             status = report.get("status")
 
@@ -535,57 +604,33 @@ with data_tab:
                 )
 
                 model_mae = report.get("mae")
-
                 baseline_mae = report.get("baseline_mae")
 
                 beats_baseline = (
-                    "Yes"
-                    if report.get("beats_baseline")
-                    else "No"
+                    "Yes" if report.get("beats_baseline") else "No"
                 )
 
-                training_rows = report.get(
-                    "training_rows"
-                )
-
-                testing_rows = report.get(
-                    "testing_rows"
-                )
+                training_rows = report.get("training_rows")
+                testing_rows = report.get("testing_rows")
 
             else:
 
-                usable_rows = report.get(
-                    "training_rows", 0
-                )
-
+                usable_rows = report.get("training_rows", 0)
                 model_mae = None
-
                 baseline_mae = None
-
                 beats_baseline = "Not evaluated"
-
                 training_rows = None
-
                 testing_rows = None
 
             report_rows.append({
-
                 "Market": market_label(target),
-
                 "Status": status,
-
                 "Usable rows": usable_rows,
-
                 "Training rows": training_rows,
-
                 "Testing rows": testing_rows,
-
                 "Model MAE": model_mae,
-
                 "Baseline MAE": baseline_mae,
-
                 "Beats baseline": beats_baseline,
-
             })
 
         st.dataframe(
@@ -601,9 +646,9 @@ with data_tab:
         )
 
         st.info(
-            "Models are currently held in Streamlit session "
-            "memory. They are not permanently saved and may "
-            "need to be trained again after a restart."
+            "Models are currently held in Streamlit session memory. "
+            "They are not permanently saved and may need to be "
+            "trained again after a restart."
         )
 
 
@@ -616,4 +661,3 @@ st.divider()
 st.caption(
     "Corners & Cards Edge · Model development build"
 )
-
