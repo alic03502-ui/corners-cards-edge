@@ -1,0 +1,100 @@
+
+"""Store original GOAL API responses for local diagnostics."""
+
+from typing import Any, Optional
+
+from data_manager import get_connection, to_json
+from datetime import datetime, timezone
+
+
+def save_raw_api_response(
+    fixture_id: str,
+    period: str,
+    source: str,
+    raw_data: Any,
+) -> None:
+    """Save or update an original statistics/events API response."""
+
+    if not fixture_id:
+        raise ValueError("fixture_id is required.")
+
+    if period not in {"full", "first_half"}:
+        raise ValueError(f"Invalid period: {period}")
+
+    if source not in {"statistics", "events"}:
+        raise ValueError(f"Invalid source: {source}")
+
+    captured_at = datetime.now(timezone.utc).isoformat()
+
+    with get_connection() as connection:
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS raw_api_responses (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                fixture_id TEXT NOT NULL,
+                period TEXT NOT NULL,
+                source TEXT NOT NULL,
+                raw_json TEXT NOT NULL,
+                captured_at TEXT NOT NULL,
+                UNIQUE (fixture_id, period, source)
+            )
+        """)
+
+        connection.execute("""
+            INSERT INTO raw_api_responses (
+                fixture_id,
+                period,
+                source,
+                raw_json,
+                captured_at
+            )
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(fixture_id, period, source) DO UPDATE SET
+                raw_json = excluded.raw_json,
+                captured_at = excluded.captured_at
+        """, (
+            str(fixture_id),
+            period,
+            source,
+            to_json(raw_data),
+            captured_at,
+        ))
+
+        connection.commit()
+
+
+def get_raw_api_responses(
+    fixture_id: str,
+    period: Optional[str] = None,
+) -> list[dict]:
+    """Retrieve preserved API responses for a fixture."""
+
+    with get_connection() as connection:
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS raw_api_responses (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                fixture_id TEXT NOT NULL,
+                period TEXT NOT NULL,
+                source TEXT NOT NULL,
+                raw_json TEXT NOT NULL,
+                captured_at TEXT NOT NULL,
+                UNIQUE (fixture_id, period, source)
+            )
+        """)
+
+        if period:
+            rows = connection.execute("""
+                SELECT *
+                FROM raw_api_responses
+                WHERE fixture_id = ?
+                AND period = ?
+                ORDER BY source
+            """, (str(fixture_id), period)).fetchall()
+        else:
+            rows = connection.execute("""
+                SELECT *
+                FROM raw_api_responses
+                WHERE fixture_id = ?
+                ORDER BY period, source
+            """, (str(fixture_id),)).fetchall()
+
+    return [dict(row) for row in rows]
