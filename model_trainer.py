@@ -1,14 +1,4 @@
-
-"""Train separate baseline models for the 12 corners and cards markets.
-
-This module:
-- Uses completed matches only.
-- Builds historical features from completed matches only.
-- Trains one model per target market.
-- Keeps target columns out of the input features.
-- Evaluates models using a chronological holdout.
-- Does not make API requests.
-"""
+"""Train separate models for the 12 corners and yellow-card markets."""
 
 from typing import Any, Dict, List, Optional
 
@@ -48,7 +38,6 @@ FEATURES.extend([
 ])
 
 
-# Only these recognized statuses are treated as completed.
 COMPLETED_STATUSES = {
     "finished",
     "complete",
@@ -66,16 +55,11 @@ COMPLETED_STATUSES = {
 
 
 def _is_completed(match: Dict[str, Any]) -> bool:
-    """Check whether a match has a recognized completed status."""
-
     status = str(match.get("status") or "").strip().lower()
-
     return status in COMPLETED_STATUSES
 
 
 def _valid_target(value: Any) -> Optional[float]:
-    """Return a valid non-negative numeric target."""
-
     if value is None or isinstance(value, bool):
         return None
 
@@ -92,8 +76,6 @@ def _valid_target(value: Any) -> Optional[float]:
 
 
 def _build_model() -> Pipeline:
-    """Create a model pipeline that handles missing feature values."""
-
     return Pipeline([
         (
             "imputer",
@@ -115,8 +97,6 @@ def _prepare_rows(
     rows: List[Dict[str, Any]],
     target: str,
 ):
-    """Separate model inputs from the requested target."""
-
     usable_rows = []
 
     for row in rows:
@@ -145,7 +125,6 @@ def train_models(
     matches: Optional[List[Dict[str, Any]]] = None,
     min_rows: int = 30,
 ) -> Dict[str, Any]:
-    """Train and evaluate one model for each available target."""
 
     if min_rows < 10:
         raise ValueError("min_rows must be at least 10.")
@@ -153,20 +132,19 @@ def train_models(
     if matches is None:
         matches = build_historical_dataset()
 
-    # Never use unfinished matches as training history.
     completed_matches = [
         match
         for match in matches
         if _is_completed(match)
     ]
 
-    # Build features using completed matches only.
     training_rows = build_training_dataset(
         completed_matches
     )
 
     models = {}
     reports = {}
+    distribution_params = {}
 
     for target in TARGETS:
 
@@ -185,7 +163,6 @@ def train_models(
             }
             continue
 
-        # Keep the newest 20% for chronological evaluation.
         split_index = int(row_count * 0.8)
 
         if split_index < 1 or split_index >= row_count:
@@ -225,12 +202,38 @@ def train_models(
             for row in test_rows
         ]
 
+        # Estimate market-specific overdispersion from training data only.
+        target_mean = sum(y_train) / len(y_train)
+
+        if len(y_train) > 1 and target_mean > 0:
+
+            target_variance = sum(
+                (value - target_mean) ** 2
+                for value in y_train
+            ) / (len(y_train) - 1)
+
+            alpha = max(
+                0.0,
+                (target_variance - target_mean)
+                / (target_mean ** 2),
+            )
+
+        else:
+            target_variance = target_mean
+            alpha = 0.0
+
+        distribution_params[target] = {
+            "alpha": float(alpha),
+            "training_mean": float(target_mean),
+            "training_variance": float(target_variance),
+            "training_rows": len(y_train),
+        }
+
         model = _build_model()
         model.fit(X_train, y_train)
 
         predictions = model.predict(X_test)
 
-        # Compare against a simple training-set median baseline.
         baseline_value = sorted(y_train)[len(y_train) // 2]
 
         baseline_predictions = [
@@ -256,12 +259,13 @@ def train_models(
             "testing_rows": len(test_rows),
             "mae": round(float(model_mae), 4),
             "baseline_mae": round(float(baseline_mae), 4),
-            "beats_baseline": model_mae < baseline_mae,
+            "beats_baseline": bool(model_mae < baseline_mae),
         }
 
     return {
         "models": models,
         "reports": reports,
+        "distribution_params": distribution_params,
         "completed_matches": len(completed_matches),
         "training_rows": len(training_rows),
         "feature_count": len(FEATURES),
@@ -272,7 +276,6 @@ def train_models(
 def get_model_summary(
     training_result: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """Return a simple summary without exposing model objects."""
 
     reports = training_result.get("reports", {})
 
@@ -308,4 +311,4 @@ def get_model_summary(
         "markets_trained": trained,
         "markets_without_enough_data": insufficient,
         "markets_beating_baseline": beating_baseline,
-        }
+    }   
