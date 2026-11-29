@@ -40,6 +40,8 @@ defaults = {
     "selected_api_fixture": None,
     "prediction_result": None,
     "prediction_error": None,
+    "diagnostic_results": None,
+    "diagnostic_error": None,
 }
 
 for key, value in defaults.items():
@@ -1011,3 +1013,160 @@ st.caption(
     "Corners & Cards Edge · Model development build"
 )
 
+
+# ==================================================
+# API RESPONSE DIAGNOSTIC
+# ==================================================
+
+st.divider()
+st.header("API Response Diagnostic")
+
+st.write(
+    "Inspect the actual GOAL API statistics and event responses "
+    "for one historical match. This diagnostic does not change "
+    "or save any statistics."
+)
+
+diagnostic_matches = [
+    match for match in stored_matches
+    if match.get("fixture_id")
+]
+
+if diagnostic_matches and api_key_configured:
+
+    selected_diagnostic_id = st.selectbox(
+        "Choose a historical match",
+        options=[
+            str(match["fixture_id"])
+            for match in diagnostic_matches
+        ],
+        format_func=lambda fixture_id: next(
+            (
+                f"{match.get('home_team')} vs "
+                f"{match.get('away_team')} | "
+                f"{match.get('match_date')} | "
+                f"ID: {fixture_id}"
+                for match in diagnostic_matches
+                if str(match["fixture_id"]) == fixture_id
+            ),
+            fixture_id,
+        ),
+        key="diagnostic_fixture_id",
+    )
+
+    if st.button(
+        "Inspect Raw API Statistics and Events",
+        type="primary",
+        use_container_width=True,
+    ):
+
+        diagnostic_results = {}
+
+        try:
+
+            client = client_from_streamlit_secrets()
+
+            with st.spinner("Retrieving raw API responses..."):
+
+                # Full-match statistics
+                try:
+                    diagnostic_results["full_match_statistics"] = (
+                        client.get_fixture_statistics(
+                            selected_diagnostic_id,
+                            half="full",
+                        )
+                    )
+                except Exception as error:
+                    diagnostic_results["full_match_statistics_error"] = (
+                        str(error)
+                    )
+
+                # First-half statistics
+                try:
+                    diagnostic_results["first_half_statistics"] = (
+                        client.get_fixture_statistics(
+                            selected_diagnostic_id,
+                            half="1half",
+                        )
+                    )
+                except Exception as error:
+                    diagnostic_results["first_half_statistics_error"] = (
+                        str(error)
+                    )
+
+                # Match events
+                try:
+                    diagnostic_results["events_and_cards"] = (
+                        client.get_fixture_events(
+                            selected_diagnostic_id,
+                        )
+                    )
+                except Exception as error:
+                    diagnostic_results["events_and_cards_error"] = (
+                        str(error)
+                    )
+
+            st.session_state.diagnostic_results = diagnostic_results
+            st.session_state.diagnostic_error = None
+
+        except Exception as error:
+
+            st.session_state.diagnostic_error = str(error)
+            st.session_state.diagnostic_results = None
+
+    if st.session_state.diagnostic_error:
+
+        st.error(
+            "Diagnostic connection failed: "
+            + st.session_state.diagnostic_error
+        )
+
+    if st.session_state.diagnostic_results is not None:
+
+        results = st.session_state.diagnostic_results
+
+        st.success(
+            "Diagnostic requests finished. "
+            "Check each response below."
+        )
+
+        st.caption(
+            f"Fixture ID inspected: {selected_diagnostic_id}"
+        )
+
+        with st.expander(
+            "1. Full-match statistics response",
+            expanded=True,
+        ):
+
+            if "full_match_statistics_error" in results:
+                st.error(results["full_match_statistics_error"])
+            else:
+                st.json(results.get("full_match_statistics"))
+
+        with st.expander(
+            "2. First-half statistics response",
+            expanded=True,
+        ):
+
+            if "first_half_statistics_error" in results:
+                st.error(results["first_half_statistics_error"])
+            else:
+                st.json(results.get("first_half_statistics"))
+
+        with st.expander(
+            "3. Events and cards response",
+            expanded=True,
+        ):
+
+            if "events_and_cards_error" in results:
+                st.error(results["events_and_cards_error"])
+            else:
+                st.json(results.get("events_and_cards"))
+
+else:
+
+    st.warning(
+        "No stored matches with fixture IDs are available, "
+        "or the API key is not configured."
+    )
