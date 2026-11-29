@@ -1,3 +1,4 @@
+
 import streamlit as st
 from datetime import date, timedelta
 
@@ -753,8 +754,7 @@ with data_tab:
 
     st.warning(
         "Synchronization makes real API requests. "
-        "The historical results and statistics response formats "
-        "still need validation."
+        "The hard request budget is 200 API requests per run."
     )
 
     default_end = date.today()
@@ -773,8 +773,9 @@ with data_tab:
         sync_end = None
 
     st.caption(
-        "Collection target: up to 150 usable records for each of the 12 markets. "
-        "The app will inspect up to 600 completed fixtures and reuse cached API responses."
+        "Hard safety limit: maximum 200 API requests per sync "
+        "and maximum 60 inspected fixtures. Cached responses "
+        "are reused without consuming API requests."
     )
 
     if st.button(
@@ -805,7 +806,7 @@ with data_tab:
                     page_size=100,
                     max_pages=6,
                     target_per_market=150,
-                    max_inspect_fixtures=600,
+                    max_inspect_fixtures=60,
                 )
 
                 st.session_state.sync_report = report
