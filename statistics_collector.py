@@ -6,12 +6,14 @@ yellow cards. The events endpoint is used only as a fallback
 when yellow-card statistics are absent.
 
 Missing values remain None.
+Original API responses are preserved for local diagnostics.
 """
 
 from typing import Any, Dict, List
 
 from api_client import GoalAPIError
 from data_manager import save_statistics
+from raw_response_store import save_raw_api_response
 from data_processor import (
     count_yellow_cards,
     extract_statistics,
@@ -58,7 +60,6 @@ class StatisticsCollector:
 
             existing = unique_records.get(metric)
 
-            # Prefer a complete record over an incomplete duplicate.
             if existing is None:
                 unique_records[metric] = record
 
@@ -115,6 +116,8 @@ class StatisticsCollector:
             "fixture_id": str(fixture_id),
             "period": period,
             "statistics_received": False,
+            "raw_statistics_saved": False,
+            "raw_events_saved": False,
             "corners_saved": False,
             "yellow_cards_saved": False,
             "events_fallback_used": False,
@@ -130,8 +133,7 @@ class StatisticsCollector:
         api_half = self.PERIODS[period]
         statistic_records = []
 
-        # 1. Retrieve statistics. This endpoint can provide
-        # both corners and yellow cards.
+        # 1. Retrieve statistics and preserve the original response.
         try:
             statistics_payload = self.api.get_fixture_statistics(
                 fixture_id,
@@ -139,6 +141,15 @@ class StatisticsCollector:
             )
 
             report["statistics_received"] = True
+
+            save_raw_api_response(
+                fixture_id=str(fixture_id),
+                period=period,
+                source="statistics",
+                raw_data=statistics_payload,
+            )
+
+            report["raw_statistics_saved"] = True
 
             statistic_records = self._extract_statistic_records(
                 statistics_payload,
@@ -171,7 +182,7 @@ class StatisticsCollector:
 
         except Exception as exc:
             report["errors"].append(
-                f"Statistics processing error: {exc}"
+                f"Statistics processing/storage error: {exc}"
             )
 
         # 2. Use events only if statistics did not contain
@@ -188,6 +199,15 @@ class StatisticsCollector:
                 )
 
                 report["events_fallback_used"] = True
+
+                save_raw_api_response(
+                    fixture_id=str(fixture_id),
+                    period=period,
+                    source="events",
+                    raw_data=events_payload,
+                )
+
+                report["raw_events_saved"] = True
 
                 card_records = self._extract_card_records(
                     events_payload,
@@ -210,7 +230,7 @@ class StatisticsCollector:
 
             except Exception as exc:
                 report["errors"].append(
-                    f"Card processing error: {exc}"
+                    f"Events processing/storage error: {exc}"
                 )
 
         return report
@@ -271,6 +291,8 @@ def format_collection_report(
             "",
             f"{period.replace('_', ' ').title()}:",
             f"  Statistics received: {result.get('statistics_received')}",
+            f"  Raw statistics saved: {result.get('raw_statistics_saved')}",
+            f"  Raw events saved: {result.get('raw_events_saved')}",
             f"  Corners saved: {result.get('corners_saved')}",
             f"  Yellow cards saved: {result.get('yellow_cards_saved')}",
             f"  Events fallback used: {result.get('events_fallback_used')}",
