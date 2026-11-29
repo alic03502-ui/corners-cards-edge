@@ -249,4 +249,4 @@ def get_training_summary(
             for row in rows
             if row.get("away_previous_matches", 0) > 0
         ),
-    }
+        }
