@@ -796,28 +796,25 @@ with data_tab:
         st.session_state.sync_error = None
         st.session_state.sync_report = None
 
-        try:
-
+                try:
             with st.spinner(
                 "Importing matches and collecting statistics..."
             ):
-
                 api_client = client_from_streamlit_secrets()
 
-    report = sync_historical_data(
-    api_client=api_client,
-    date_from=sync_start.isoformat(),
-    date_to=sync_end.isoformat(),
-    page_size=100,
-    max_pages=6,
-    target_per_market=150,
-    max_inspect_fixtures=600,
-)
+                report = sync_historical_data(
+                    api_client=api_client,
+                    date_from=sync_start.isoformat(),
+                    date_to=sync_end.isoformat(),
+                    page_size=100,
+                    max_pages=6,
+                    target_per_market=150,
+                    max_inspect_fixtures=600,
+                )
 
                 st.session_state.sync_report = report
 
         except Exception as error:
-
             st.session_state.sync_error = str(error)
 
     if st.session_state.sync_error:
