@@ -1,11 +1,11 @@
 
 """Collect and store corners and yellow-card statistics.
 
-Important:
-- API requests happen only when a collection method is called.
-- Missing statistics are never converted to zero.
-- Yellow cards are counted only when explicitly identified.
-- Actual GOAL API response structures still need verification.
+Statistics endpoint is the primary source for both corners and
+yellow cards. The events endpoint is used only as a fallback
+when yellow-card statistics are absent.
+
+Missing values remain None.
 """
 
 from typing import Any, Dict, List
@@ -31,44 +31,59 @@ class StatisticsCollector:
         self.api = api_client
 
     @staticmethod
-    def _extract_corner_records(
+    def _extract_statistic_records(
         payload: Any,
         period: str,
     ) -> List[Dict[str, Any]]:
-        """Extract recognized corner statistics."""
+        """Extract corners and yellow cards without duplicates."""
 
         extracted = extract_statistics(
             payload,
             period=period,
         )
 
-        records = []
+        unique_records = {}
 
         for item in extracted:
-            if item.get("name") != "corners":
+            metric = item.get("name")
+
+            if metric not in {"corners", "yellow_cards"}:
                 continue
 
-            records.append({
-                "name": "corners",
+            record = {
+                "name": metric,
                 "home": item.get("home"),
                 "away": item.get("away"),
-            })
+            }
 
-        return records
+            existing = unique_records.get(metric)
+
+            # Prefer a complete record over an incomplete duplicate.
+            if existing is None:
+                unique_records[metric] = record
+
+            elif (
+                existing.get("home") is None
+                or existing.get("away") is None
+            ) and (
+                record.get("home") is not None
+                and record.get("away") is not None
+            ):
+                unique_records[metric] = record
+
+        return list(unique_records.values())
 
     @staticmethod
     def _extract_card_records(
         events_payload: Any,
         period: str,
     ) -> List[Dict[str, Any]]:
-        """Count explicitly identified yellow cards."""
+        """Fallback: count explicitly identified yellow-card events."""
 
         identified_cards = extract_yellow_cards_from_events(
             events_payload
         )
 
-        # Do not claim a zero-card match when no yellow cards
-        # were actually identified in the event data.
         if not identified_cards:
             return []
 
@@ -102,6 +117,7 @@ class StatisticsCollector:
             "statistics_received": False,
             "corners_saved": False,
             "yellow_cards_saved": False,
+            "events_fallback_used": False,
             "errors": [],
         }
 
@@ -112,8 +128,10 @@ class StatisticsCollector:
             return report
 
         api_half = self.PERIODS[period]
+        statistic_records = []
 
-        # 1. Retrieve match statistics, including corners.
+        # 1. Retrieve statistics. This endpoint can provide
+        # both corners and yellow cards.
         try:
             statistics_payload = self.api.get_fixture_statistics(
                 fixture_id,
@@ -122,19 +140,29 @@ class StatisticsCollector:
 
             report["statistics_received"] = True
 
-            corner_records = self._extract_corner_records(
+            statistic_records = self._extract_statistic_records(
                 statistics_payload,
                 period,
             )
 
-            if corner_records:
+            if statistic_records:
                 save_statistics(
                     fixture_id=str(fixture_id),
                     period=period,
-                    statistics=corner_records,
+                    statistics=statistic_records,
                 )
 
-                report["corners_saved"] = True
+                saved_metrics = {
+                    item["name"] for item in statistic_records
+                }
+
+                report["corners_saved"] = (
+                    "corners" in saved_metrics
+                )
+
+                report["yellow_cards_saved"] = (
+                    "yellow_cards" in saved_metrics
+                )
 
         except GoalAPIError as exc:
             report["errors"].append(
@@ -146,37 +174,44 @@ class StatisticsCollector:
                 f"Statistics processing error: {exc}"
             )
 
-        # 2. Retrieve match events to identify yellow cards.
-        # The event endpoint is called once per period here.
-        # We use the same event payload to calculate both periods.
-        try:
-            events_payload = self.api.get_fixture_events(
-                fixture_id
-            )
+        # 2. Use events only if statistics did not contain
+        # a yellow-card statistic for this period.
+        has_yellow_card_statistic = any(
+            item.get("name") == "yellow_cards"
+            for item in statistic_records
+        )
 
-            card_records = self._extract_card_records(
-                events_payload,
-                period,
-            )
-
-            if card_records:
-                save_statistics(
-                    fixture_id=str(fixture_id),
-                    period=period,
-                    statistics=card_records,
+        if not has_yellow_card_statistic:
+            try:
+                events_payload = self.api.get_fixture_events(
+                    fixture_id
                 )
 
-                report["yellow_cards_saved"] = True
+                report["events_fallback_used"] = True
 
-        except GoalAPIError as exc:
-            report["errors"].append(
-                f"Events API error: {exc}"
-            )
+                card_records = self._extract_card_records(
+                    events_payload,
+                    period,
+                )
 
-        except Exception as exc:
-            report["errors"].append(
-                f"Card processing error: {exc}"
-            )
+                if card_records:
+                    save_statistics(
+                        fixture_id=str(fixture_id),
+                        period=period,
+                        statistics=card_records,
+                    )
+
+                    report["yellow_cards_saved"] = True
+
+            except GoalAPIError as exc:
+                report["errors"].append(
+                    f"Events API error: {exc}"
+                )
+
+            except Exception as exc:
+                report["errors"].append(
+                    f"Card processing error: {exc}"
+                )
 
         return report
 
@@ -238,6 +273,7 @@ def format_collection_report(
             f"  Statistics received: {result.get('statistics_received')}",
             f"  Corners saved: {result.get('corners_saved')}",
             f"  Yellow cards saved: {result.get('yellow_cards_saved')}",
+            f"  Events fallback used: {result.get('events_fallback_used')}",
         ])
 
     errors = report.get("errors", [])
@@ -249,3 +285,4 @@ def format_collection_report(
             lines.append(f"- {error}")
 
     return "\n".join(lines)
+    
