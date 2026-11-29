@@ -1,7 +1,11 @@
 
 import streamlit as st
+import pandas as pd
 
 from api_client import client_from_streamlit_secrets
+from data_manager import get_database_summary
+from dataset_builder import get_dataset_summary
+from model_trainer import train_models, get_model_summary
 
 
 st.set_page_config(
@@ -11,23 +15,47 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
+
+# --------------------------------------------------
+# APP HEADER
+# --------------------------------------------------
+
 st.title("⚽ Corners & Cards Edge")
-st.caption("Football analysis for corner and yellow-card markets")
+st.caption(
+    "Football analysis for corner and yellow-card markets"
+)
 
-# API client setup.
-# This only loads the configured key. It does NOT send API requests.
 
-api_client = None
+# --------------------------------------------------
+# API KEY CHECK
+# This does not send API requests.
+# --------------------------------------------------
+
 api_key_configured = False
 
 try:
-    api_client = client_from_streamlit_secrets()
+    client_from_streamlit_secrets()
     api_key_configured = True
-except ValueError:
-    api_client = None
+except (ValueError, Exception):
+    api_key_configured = False
 
 
-# Sidebar filters
+# --------------------------------------------------
+# SESSION STATE
+# Keep trained models available during this session.
+# --------------------------------------------------
+
+if "training_result" not in st.session_state:
+    st.session_state.training_result = None
+
+if "training_error" not in st.session_state:
+    st.session_state.training_error = None
+
+
+# --------------------------------------------------
+# SIDEBAR FILTERS
+# --------------------------------------------------
+
 with st.sidebar:
     st.header("Match filters")
 
@@ -57,99 +85,367 @@ with st.sidebar:
 
     if api_key_configured:
         st.success("GOAL API key configured")
-        st.caption("API connection has not been tested yet.")
+        st.caption("API connection has not been tested.")
     else:
-        st.info("GOAL API key will be configured later")
+        st.info("GOAL API key not configured")
 
-    st.caption("No API requests are being made yet.")
+    st.caption("No API requests are made by this dashboard yet.")
 
 
-# Dashboard overview
+# --------------------------------------------------
+# OVERVIEW
+# --------------------------------------------------
+
 col1, col2, col3 = st.columns(3)
 
 col1.metric("Market", market_family)
 col2.metric("Mode", match_mode)
-col3.metric("Selection", f"{period} · {team_scope}")
+col3.metric(
+    "Selection",
+    f"{period} · {team_scope}",
+)
 
 st.divider()
 
 
-# Main dashboard tabs
+# --------------------------------------------------
+# HELPER: MARKET LABEL
+# --------------------------------------------------
+
+def market_label(target):
+    parts = target.split("_")
+
+    if target.startswith("yellow_cards_"):
+        metric = "Yellow cards"
+        remaining = target[len("yellow_cards_"):]
+    else:
+        metric = "Corners"
+        remaining = target[len("corners_"):]
+
+    period_part, side = remaining.rsplit("_", 1)
+
+    period_name = {
+        "full": "Full match",
+        "first_half": "First half",
+    }.get(period_part, period_part)
+
+    side_name = {
+        "total": "Total",
+        "home": "Home",
+        "away": "Away",
+    }.get(side, side)
+
+    return f"{period_name} {side_name} {metric}"
+
+
+# --------------------------------------------------
+# MAIN TABS
+# --------------------------------------------------
+
 fixtures_tab, predictions_tab, data_tab = st.tabs(
-    ["Fixtures", "Predictions", "Data status"]
+    ["Fixtures", "Predictions", "Data & Models"]
 )
 
 
-# Fixtures
+# --------------------------------------------------
+# FIXTURES
+# --------------------------------------------------
+
 with fixtures_tab:
+
     st.subheader(f"{match_mode} fixtures")
 
     st.info(
-        "Fixtures will appear here after we connect the GOAL API."
+        "Fixtures will appear here after GOAL API "
+        "connection and data validation."
     )
 
-    st.dataframe(
-        [],
-        use_container_width=True,
-        hide_index=True,
+    st.caption(
+        "API fixture retrieval is not enabled yet."
     )
 
 
-# Predictions
+# --------------------------------------------------
+# PREDICTIONS
+# --------------------------------------------------
+
 with predictions_tab:
+
     st.subheader("Market predictions")
 
-    markets = [
-        "Full-match total corners",
-        "Full-match home corners",
-        "Full-match away corners",
-        "First-half total corners",
-        "First-half home corners",
-        "First-half away corners",
-        "Full-match total yellow cards",
-        "Full-match home yellow cards",
-        "Full-match away yellow cards",
-        "First-half total yellow cards",
-        "First-half home yellow cards",
-        "First-half away yellow cards",
-    ]
-
     st.info(
-        "Prediction probabilities and fair odds will be added "
-        "after we establish the available data."
+        "Expected-count predictions will appear here "
+        "after historical data is collected and models "
+        "are trained."
     )
 
+    st.caption(
+        "Prediction probabilities, fair odds, and live "
+        "predictions are not available yet."
+    )
+
+    if st.session_state.training_result is None:
+
+        st.warning(
+            "Train the models in the Data & Models tab first."
+        )
+
+    else:
+
+        reports = st.session_state.training_result.get(
+            "reports", {}
+        )
+
+        prediction_rows = []
+
+        for target, report in reports.items():
+
+            prediction_rows.append({
+                "Market": market_label(target),
+                "Model status": report.get("status"),
+                "Training rows": report.get(
+                    "training_rows", 0
+                ),
+                "Testing rows": report.get(
+                    "testing_rows", 0
+                ),
+            })
+
+        st.dataframe(
+            prediction_rows,
+            use_container_width=True,
+            hide_index=True,
+        )
+
+
+# --------------------------------------------------
+# DATA AND MODELS
+# --------------------------------------------------
+
+with data_tab:
+
+    st.subheader("Data and model status")
+
+    # Database overview
+    database_summary = get_database_summary()
+
+    col1, col2, col3 = st.columns(3)
+
+    col1.metric(
+        "Historical matches",
+        database_summary["historical_matches"],
+    )
+
+    col2.metric(
+        "Statistics records",
+        database_summary["statistics_records"],
+    )
+
+    col3.metric(
+        "Live snapshots",
+        database_summary["live_snapshots"],
+    )
+
+    st.divider()
+
+    # API status
+    st.subheader("API connection")
+
+    if api_key_configured:
+        st.success("GOAL API key is configured.")
+    else:
+        st.warning(
+            "GOAL API key has not been configured."
+        )
+
+    st.caption(
+        "The API connection and endpoint coverage "
+        "have not been tested."
+    )
+
+    st.divider()
+
+    # Historical data coverage
+    st.subheader("Historical data coverage")
+
+    dataset_summary = get_dataset_summary()
+
+    st.write(
+        f"Matches in historical dataset: "
+        f"**{dataset_summary['matches']}**"
+    )
+
+    coverage_rows = []
+
+    for target, values in dataset_summary["targets"].items():
+
+        coverage_rows.append({
+            "Market": market_label(target),
+            "Available records": values["available"],
+            "Missing records": values["missing"],
+        })
+
     st.dataframe(
-        {
-            "Market": markets,
-            "Status": ["Not modelled yet"] * len(markets),
-        },
+        coverage_rows,
         use_container_width=True,
         hide_index=True,
     )
 
+    st.divider()
 
-# Data status
-with data_tab:
-    st.subheader("Data and model status")
+    # Model training
+    st.subheader("Model training")
 
-    if api_key_configured:
-        st.success("API key is available.")
-    else:
-        st.warning("API key has not been configured.")
+    st.write(
+        "Train separate models for each of the 12 "
+        "corners and yellow-card markets."
+    )
 
-    st.warning("API coverage has not been tested yet.")
+    st.warning(
+        "Training uses only matches marked as completed. "
+        "Results depend on the quality and coverage of "
+        "the historical data."
+    )
 
-    st.write("""
-    - GOAL API client: integrated
-    - GOAL API requests: not enabled yet
-    - Historical corners: not verified
-    - Historical yellow cards: not verified
-    - First-half statistics: not verified
-    - Live statistics and events: not verified
-    - Prediction models: not built yet
-    """)
+    if st.button(
+        "Train / refresh models",
+        type="primary",
+        use_container_width=True,
+    ):
 
+        st.session_state.training_error = None
+
+        try:
+
+            with st.spinner(
+                "Building features and training models..."
+            ):
+
+                st.session_state.training_result = train_models()
+
+        except Exception as error:
+
+            st.session_state.training_result = None
+            st.session_state.training_error = str(error)
+
+    # Training errors
+    if st.session_state.training_error:
+
+        st.error(
+            "Model training failed: "
+            + st.session_state.training_error
+        )
+
+    # Training report
+    if st.session_state.training_result is not None:
+
+        result = st.session_state.training_result
+
+        summary = get_model_summary(result)
+
+        st.success("Training process completed.")
+
+        col1, col2, col3 = st.columns(3)
+
+        col1.metric(
+            "Completed matches",
+            summary["completed_matches"],
+        )
+
+        col2.metric(
+            "Markets trained",
+            summary["markets_trained"],
+        )
+
+        col3.metric(
+            "Markets beating baseline",
+            summary["markets_beating_baseline"],
+        )
+
+        st.divider()
+
+        st.subheader("Market evaluation report")
+
+        report_rows = []
+
+        for target, report in result.get(
+            "reports", {}
+        ).items():
+
+            status = report.get("status")
+
+            if status == "trained":
+
+                usable_rows = (
+                    report.get("training_rows", 0)
+                    + report.get("testing_rows", 0)
+                )
+
+                model_mae = report.get("mae")
+                baseline_mae = report.get("baseline_mae")
+
+                beats_baseline = (
+                    "Yes"
+                    if report.get("beats_baseline")
+                    else "No"
+                )
+
+                training_rows = report.get(
+                    "training_rows"
+                )
+
+                testing_rows = report.get(
+                    "testing_rows"
+                )
+
+            else:
+
+                usable_rows = report.get(
+                    "training_rows", 0
+                )
+
+                model_mae = None
+                baseline_mae = None
+                beats_baseline = "Not evaluated"
+                training_rows = None
+                testing_rows = None
+
+            report_rows.append({
+                "Market": market_label(target),
+                "Status": status,
+                "Usable rows": usable_rows,
+                "Training rows": training_rows,
+                "Testing rows": testing_rows,
+                "Model MAE": model_mae,
+                "Baseline MAE": baseline_mae,
+                "Beats baseline": beats_baseline,
+            })
+
+        st.dataframe(
+            report_rows,
+            use_container_width=True,
+            hide_index=True,
+        )
+
+        st.caption(
+            "MAE means Mean Absolute Error. Lower is better. "
+            "Beating the baseline is an initial comparison, "
+            "not proof of profitable predictions."
+        )
+
+        st.info(
+            "Models are currently held in Streamlit session "
+            "memory. They are not permanently saved and may "
+            "need to be trained again after a restart."
+        )
+
+
+# --------------------------------------------------
+# FOOTER
+# --------------------------------------------------
 
 st.divider()
-st.caption("Corners & Cards Edge · Foundation build")
+
+st.caption(
+    "Corners & Cards Edge · Model development build"
+)
