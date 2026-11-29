@@ -33,11 +33,51 @@ class GoalAPIClient:
             "Accept": "application/json",
         })
 
+        self.request_limit: Optional[int] = None
+        self.request_count = 0
+
+    def set_request_budget(self, limit: Optional[int]) -> None:
+        """Start a fresh API request budget."""
+        if limit is not None and limit < 1:
+            raise ValueError("Request budget must be positive.")
+
+        self.request_limit = limit
+        self.request_count = 0
+
+    def get_request_usage(self) -> dict:
+        remaining = None
+
+        if self.request_limit is not None:
+            remaining = max(
+                0,
+                self.request_limit - self.request_count,
+            )
+
+        return {
+            "requests_used": self.request_count,
+            "request_limit": self.request_limit,
+            "requests_remaining": remaining,
+        }
+
     def get(
         self,
         path: str,
         params: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
+
+        # Hard protection: no request can pass this check
+        # once the configured budget has been consumed.
+        if (
+            self.request_limit is not None
+            and self.request_count >= self.request_limit
+        ):
+            raise GoalAPIError(
+                f"Local API request budget exhausted "
+                f"({self.request_limit} requests)."
+            )
+
+        # Count every attempt, including failed requests.
+        self.request_count += 1
 
         url = f"{self.base_url}/{path.lstrip('/')}"
 
@@ -137,3 +177,4 @@ def client_from_streamlit_secrets():
         api_key = os.getenv("GOAL_API_KEY", "").strip()
 
     return GoalAPIClient(api_key)
+
