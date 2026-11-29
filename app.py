@@ -1,12 +1,20 @@
 
 import streamlit as st
-import pandas as pd
+from datetime import date, timedelta
 
 from api_client import client_from_streamlit_secrets
 from data_manager import get_database_summary
 from dataset_builder import get_dataset_summary
 from model_trainer import train_models, get_model_summary
+from historical_sync import (
+    sync_historical_data,
+    format_sync_report,
+)
 
+
+# --------------------------------------------------
+# PAGE CONFIGURATION
+# --------------------------------------------------
 
 st.set_page_config(
     page_title="Corners & Cards Edge",
@@ -21,6 +29,7 @@ st.set_page_config(
 # --------------------------------------------------
 
 st.title("⚽ Corners & Cards Edge")
+
 st.caption(
     "Football analysis for corner and yellow-card markets"
 )
@@ -36,13 +45,12 @@ api_key_configured = False
 try:
     client_from_streamlit_secrets()
     api_key_configured = True
-except (ValueError, Exception):
+except Exception:
     api_key_configured = False
 
 
 # --------------------------------------------------
 # SESSION STATE
-# Keep trained models available during this session.
 # --------------------------------------------------
 
 if "training_result" not in st.session_state:
@@ -51,12 +59,19 @@ if "training_result" not in st.session_state:
 if "training_error" not in st.session_state:
     st.session_state.training_error = None
 
+if "sync_report" not in st.session_state:
+    st.session_state.sync_report = None
+
+if "sync_error" not in st.session_state:
+    st.session_state.sync_error = None
+
 
 # --------------------------------------------------
 # SIDEBAR FILTERS
 # --------------------------------------------------
 
 with st.sidebar:
+
     st.header("Match filters")
 
     match_mode = st.radio(
@@ -81,6 +96,7 @@ with st.sidebar:
     )
 
     st.divider()
+
     st.caption("Data connection")
 
     if api_key_configured:
@@ -89,7 +105,10 @@ with st.sidebar:
     else:
         st.info("GOAL API key not configured")
 
-    st.caption("No API requests are made by this dashboard yet.")
+    st.caption(
+        "API requests are only made when you explicitly "
+        "start a synchronization."
+    )
 
 
 # --------------------------------------------------
@@ -99,7 +118,9 @@ with st.sidebar:
 col1, col2, col3 = st.columns(3)
 
 col1.metric("Market", market_family)
+
 col2.metric("Mode", match_mode)
+
 col3.metric(
     "Selection",
     f"{period} · {team_scope}",
@@ -113,11 +134,11 @@ st.divider()
 # --------------------------------------------------
 
 def market_label(target):
-    parts = target.split("_")
 
     if target.startswith("yellow_cards_"):
         metric = "Yellow cards"
         remaining = target[len("yellow_cards_"):]
+
     else:
         metric = "Corners"
         remaining = target[len("corners_"):]
@@ -226,7 +247,10 @@ with data_tab:
 
     st.subheader("Data and model status")
 
-    # Database overview
+    # --------------------------------------------------
+    # DATABASE OVERVIEW
+    # --------------------------------------------------
+
     database_summary = get_database_summary()
 
     col1, col2, col3 = st.columns(3)
@@ -248,12 +272,18 @@ with data_tab:
 
     st.divider()
 
-    # API status
+    # --------------------------------------------------
+    # API STATUS
+    # --------------------------------------------------
+
     st.subheader("API connection")
 
     if api_key_configured:
+
         st.success("GOAL API key is configured.")
+
     else:
+
         st.warning(
             "GOAL API key has not been configured."
         )
@@ -265,7 +295,120 @@ with data_tab:
 
     st.divider()
 
-    # Historical data coverage
+    # --------------------------------------------------
+    # HISTORICAL DATA SYNCHRONIZATION
+    # --------------------------------------------------
+
+    st.subheader("Historical Data Sync")
+
+    st.write(
+        "Import completed matches and collect their "
+        "full-match and first-half corner and yellow-card "
+        "statistics."
+    )
+
+    st.warning(
+        "GOAL API endpoints and response formats have "
+        "not yet been verified. Start with a limited "
+        "date range. Synchronization makes real API requests."
+    )
+
+    default_end = date.today()
+
+    default_start = default_end - timedelta(days=30)
+
+    selected_dates = st.date_input(
+        "Historical date range",
+        value=(default_start, default_end),
+        key="historical_sync_dates",
+    )
+
+    if isinstance(selected_dates, (tuple, list)) and len(selected_dates) == 2:
+
+        sync_start, sync_end = selected_dates
+
+    else:
+
+        sync_start = None
+        sync_end = None
+
+    st.caption(
+        "Safety limit: up to 100 fixtures per synchronization."
+    )
+
+    if st.button(
+        "Start Historical Data Sync",
+        type="primary",
+        use_container_width=True,
+        disabled=(
+            not api_key_configured
+            or sync_start is None
+            or sync_end is None
+            or sync_start > sync_end
+        ),
+    ):
+
+        st.session_state.sync_error = None
+        st.session_state.sync_report = None
+
+        try:
+
+            with st.spinner(
+                "Importing matches and collecting statistics..."
+            ):
+
+                api_client = client_from_streamlit_secrets()
+
+                report = sync_historical_data(
+                    api_client=api_client,
+                    date_from=sync_start.isoformat(),
+                    date_to=sync_end.isoformat(),
+                    page_size=100,
+                    max_pages=20,
+                    max_fixtures=100,
+                )
+
+                st.session_state.sync_report = report
+
+        except Exception as error:
+
+            st.session_state.sync_error = str(error)
+
+    if st.session_state.sync_error:
+
+        st.error(
+            "Historical synchronization failed: "
+            + st.session_state.sync_error
+        )
+
+    if st.session_state.sync_report is not None:
+
+        report = st.session_state.sync_report
+
+        if report.get("success"):
+
+            st.success(
+                "Historical synchronization completed."
+            )
+
+        else:
+
+            st.warning(
+                "Synchronization finished with errors "
+                "or incomplete results."
+            )
+
+        st.code(
+            format_sync_report(report),
+            language="text",
+        )
+
+    st.divider()
+
+    # --------------------------------------------------
+    # HISTORICAL DATA COVERAGE
+    # --------------------------------------------------
+
     st.subheader("Historical data coverage")
 
     dataset_summary = get_dataset_summary()
@@ -293,7 +436,10 @@ with data_tab:
 
     st.divider()
 
-    # Model training
+    # --------------------------------------------------
+    # MODEL TRAINING
+    # --------------------------------------------------
+
     st.subheader("Model training")
 
     st.write(
@@ -326,9 +472,13 @@ with data_tab:
         except Exception as error:
 
             st.session_state.training_result = None
+
             st.session_state.training_error = str(error)
 
-    # Training errors
+    # --------------------------------------------------
+    # TRAINING ERRORS
+    # --------------------------------------------------
+
     if st.session_state.training_error:
 
         st.error(
@@ -336,7 +486,10 @@ with data_tab:
             + st.session_state.training_error
         )
 
-    # Training report
+    # --------------------------------------------------
+    # TRAINING REPORT
+    # --------------------------------------------------
+
     if st.session_state.training_result is not None:
 
         result = st.session_state.training_result
@@ -382,6 +535,7 @@ with data_tab:
                 )
 
                 model_mae = report.get("mae")
+
                 baseline_mae = report.get("baseline_mae")
 
                 beats_baseline = (
@@ -405,20 +559,33 @@ with data_tab:
                 )
 
                 model_mae = None
+
                 baseline_mae = None
+
                 beats_baseline = "Not evaluated"
+
                 training_rows = None
+
                 testing_rows = None
 
             report_rows.append({
+
                 "Market": market_label(target),
+
                 "Status": status,
+
                 "Usable rows": usable_rows,
+
                 "Training rows": training_rows,
+
                 "Testing rows": testing_rows,
+
                 "Model MAE": model_mae,
+
                 "Baseline MAE": baseline_mae,
+
                 "Beats baseline": beats_baseline,
+
             })
 
         st.dataframe(
@@ -449,3 +616,4 @@ st.divider()
 st.caption(
     "Corners & Cards Edge · Model development build"
 )
+
