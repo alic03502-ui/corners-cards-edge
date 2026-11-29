@@ -1,7 +1,8 @@
-
 import streamlit as st
 from datetime import date, timedelta
+import math
 
+from probability_engine import calculate_market_probabilities
 from api_client import client_from_streamlit_secrets
 from data_manager import get_database_summary, get_historical_matches
 from dataset_builder import get_dataset_summary
@@ -650,28 +651,99 @@ with predictions_tab:
                 result["away_previous_matches"],
             )
 
-            prediction_rows = []
+            # ==========================================
+            # PROBABILITIES AND FAIR ODDS
+            # ==========================================
+
+            st.subheader("Probabilities and fair odds — all 12 markets")
+
+            st.caption(
+                "Choose a betting line for each market. "
+                "Probabilities use a Poisson or Negative Binomial "
+                "distribution. These are preliminary estimates and "
+                "still require calibration testing."
+            )
+
+            probability_rows = []
+
+            distribution_params = (
+                st.session_state.training_result.get(
+                    "distribution_params", {}
+                )
+            )
 
             for target, prediction in result["predictions"].items():
 
-                prediction_rows.append({
+                expected = prediction.get("expected_value")
+                params = distribution_params.get(target)
+
+                if (
+                    prediction.get("status") != "predicted"
+                    or expected is None
+                    or params is None
+                ):
+
+                    probability_rows.append({
+                        "Market": market_label(target),
+                        "Expected count": expected,
+                        "Line": "—",
+                        "Over probability": "Unavailable",
+                        "Over fair odds": "—",
+                        "Under probability": "Unavailable",
+                        "Under fair odds": "—",
+                    })
+
+                    continue
+
+                default_line = max(
+                    0.5,
+                    math.floor(float(expected)) + 0.5,
+                )
+
+                line = st.number_input(
+                    f"{market_label(target)} — betting line",
+                    min_value=0.5,
+                    max_value=40.5,
+                    value=float(default_line),
+                    step=0.5,
+                    key=f"probability_line_{target}",
+                )
+
+                calculated = calculate_market_probabilities(
+                    expected_value=float(expected),
+                    alpha=float(params.get("alpha", 0.0)),
+                    line=float(line),
+                )
+
+                over_probability = calculated["over_probability"]
+                under_probability = calculated["under_probability"]
+
+                probability_rows.append({
                     "Market": market_label(target),
-                    "Expected count": prediction.get("expected_value"),
-                    "Status": prediction.get("status"),
+                    "Expected count": round(float(expected), 2),
+                    "Line": line,
+                    "Over probability": f"{over_probability:.1%}",
+                    "Over fair odds": (
+                        round(1.0 / over_probability, 2)
+                        if over_probability > 0 else "—"
+                    ),
+                    "Under probability": f"{under_probability:.1%}",
+                    "Under fair odds": (
+                        round(1.0 / under_probability, 2)
+                        if under_probability > 0 else "—"
+                    ),
                 })
 
-            st.subheader("All 12 market predictions")
-
             st.dataframe(
-                prediction_rows,
+                probability_rows,
                 use_container_width=True,
                 hide_index=True,
             )
 
             st.caption(
-                "These are expected event counts from regression models, "
-                "not probabilities or fair odds. Missing or untrained markets "
-                "remain unavailable."
+                "Fair odds = 1 divided by estimated probability. "
+                "They exclude bookmaker margin and are not bet "
+                "recommendations. Validate calibration before staking."
             )
 
     st.divider()
