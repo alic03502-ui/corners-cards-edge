@@ -778,7 +778,7 @@ with data_tab:
         sync_end = None
 
     st.caption(
-        "Safety limit: up to 100 fixtures per synchronization."
+        "Safety limit: up to 150 candidate fixtures inspected to find up to 100 complete matches. Each complete match must have full-match and first-half corners and yellow cards."
     )
 
     if st.button(
