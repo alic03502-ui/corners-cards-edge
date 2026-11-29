@@ -228,8 +228,17 @@ def get_training_summary(
     return {
         "training_rows": len(rows),
         "feature_count": (
-            len(rows[0]) - 8 if rows else 0
-        ),
+    sum(
+        1
+        for key in rows[0]
+        if key.endswith(("_avg5", "_count5"))
+        or key in {
+            "home_previous_matches",
+            "away_previous_matches",
+        }
+    )
+    if rows else 0
+),
         "matches_with_home_history": sum(
             1
             for row in rows
