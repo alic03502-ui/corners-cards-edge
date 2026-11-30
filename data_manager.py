@@ -8,11 +8,18 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 
-# Database location
+# ==================================================
+# DATABASE CONFIGURATION
+# ==================================================
+
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 DB_PATH = DATA_DIR / "corners_cards_edge.sqlite3"
 
+
+# ==================================================
+# DATABASE CONNECTION
+# ==================================================
 
 def get_connection():
     """Create a database connection and ensure the folder exists."""
@@ -29,14 +36,22 @@ def get_connection():
     return connection
 
 
+# ==================================================
+# DATA CONVERSION
+# ==================================================
+
 def to_json(data: Any) -> str:
     """Convert Python data into JSON safely."""
 
-    return json.dumps(data, ensure_ascii=False, default=str)
+    return json.dumps(
+        data,
+        ensure_ascii=False,
+        default=str,
+    )
 
 
 def to_number(value: Any) -> Optional[float]:
-    """Convert a valid numeric value to float.
+    """Convert valid numeric values to float.
 
     Missing or invalid values remain None.
     They are never converted to zero.
@@ -50,9 +65,14 @@ def to_number(value: Any) -> Optional[float]:
 
     try:
         return float(value)
+
     except (TypeError, ValueError):
         return None
 
+
+# ==================================================
+# DATABASE INITIALIZATION
+# ==================================================
 
 def initialize_database():
     """Create all database tables if they do not exist."""
@@ -121,6 +141,10 @@ def initialize_database():
         connection.commit()
 
 
+# ==================================================
+# SAVE HISTORICAL MATCH
+# ==================================================
+
 def save_match(
     fixture_id: str,
     match_date: Optional[str] = None,
@@ -131,7 +155,10 @@ def save_match(
     status: Optional[str] = None,
     raw_data: Optional[dict] = None,
 ):
-    """Insert or update a historical match."""
+    """Insert or update a historical match.
+
+    Missing incoming fields never erase existing information.
+    """
 
     if not fixture_id:
         raise ValueError("fixture_id is required.")
@@ -139,6 +166,7 @@ def save_match(
     now = datetime.now(timezone.utc).isoformat()
 
     with get_connection() as connection:
+
         connection.execute("""
             INSERT INTO historical_matches (
                 fixture_id,
@@ -154,35 +182,44 @@ def save_match(
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 
             ON CONFLICT(fixture_id) DO UPDATE SET
+
                 match_date = COALESCE(
                     excluded.match_date,
                     historical_matches.match_date
                 ),
+
                 league = COALESCE(
                     excluded.league,
                     historical_matches.league
                 ),
+
                 season = COALESCE(
                     excluded.season,
                     historical_matches.season
                 ),
+
                 home_team = COALESCE(
                     excluded.home_team,
                     historical_matches.home_team
                 ),
+
                 away_team = COALESCE(
                     excluded.away_team,
                     historical_matches.away_team
                 ),
+
                 status = COALESCE(
                     excluded.status,
                     historical_matches.status
                 ),
+
                 raw_json = COALESCE(
                     excluded.raw_json,
                     historical_matches.raw_json
                 ),
+
                 updated_at = excluded.updated_at
+
         """, (
             str(fixture_id),
             match_date,
@@ -198,6 +235,10 @@ def save_match(
         connection.commit()
 
 
+# ==================================================
+# SAVE MATCH STATISTICS
+# ==================================================
+
 def save_statistics(
     fixture_id: str,
     period: str,
@@ -205,7 +246,7 @@ def save_statistics(
 ):
     """Save normalized match statistics.
 
-    Expected statistic format:
+    Expected format:
 
     [
         {
@@ -220,8 +261,11 @@ def save_statistics(
         }
     ]
 
-    Supported period labels are full, first_half and second_half.
-    Values can be None when unavailable.
+    Supported periods:
+    full, first_half, second_half
+
+    Missing values remain None.
+    Existing valid values are preserved when new values are missing.
     """
 
     if not fixture_id:
@@ -234,9 +278,7 @@ def save_statistics(
     }
 
     if period not in allowed_periods:
-        raise ValueError(
-            f"Invalid period: {period}"
-        )
+        raise ValueError(f"Invalid period: {period}")
 
     now = datetime.now(timezone.utc).isoformat()
 
@@ -269,10 +311,24 @@ def save_statistics(
                     period,
                     metric_name
                 ) DO UPDATE SET
-                    home_value = excluded.home_value,
-                    away_value = excluded.away_value,
-                    raw_json = excluded.raw_json,
+
+                    home_value = COALESCE(
+                        excluded.home_value,
+                        match_statistics.home_value
+                    ),
+
+                    away_value = COALESCE(
+                        excluded.away_value,
+                        match_statistics.away_value
+                    ),
+
+                    raw_json = COALESCE(
+                        excluded.raw_json,
+                        match_statistics.raw_json
+                    ),
+
                     updated_at = excluded.updated_at
+
             """, (
                 str(fixture_id),
                 period,
@@ -285,6 +341,10 @@ def save_statistics(
 
         connection.commit()
 
+
+# ==================================================
+# SAVE LIVE SNAPSHOT
+# ==================================================
 
 def save_live_snapshot(
     fixture_id: str,
@@ -300,6 +360,7 @@ def save_live_snapshot(
     captured_at = datetime.now(timezone.utc).isoformat()
 
     with get_connection() as connection:
+
         connection.execute("""
             INSERT INTO live_snapshots (
                 fixture_id,
@@ -320,10 +381,15 @@ def save_live_snapshot(
         connection.commit()
 
 
+# ==================================================
+# GET HISTORICAL MATCHES
+# ==================================================
+
 def get_historical_matches(limit: int = 500):
-    """Return the most recently updated historical matches."""
+    """Return the most recently dated historical matches."""
 
     with get_connection() as connection:
+
         rows = connection.execute("""
             SELECT *
             FROM historical_matches
@@ -334,6 +400,10 @@ def get_historical_matches(limit: int = 500):
     return [dict(row) for row in rows]
 
 
+# ==================================================
+# GET MATCH STATISTICS
+# ==================================================
+
 def get_match_statistics(
     fixture_id: str,
     period: Optional[str] = None,
@@ -343,24 +413,35 @@ def get_match_statistics(
     with get_connection() as connection:
 
         if period:
+
             rows = connection.execute("""
                 SELECT *
                 FROM match_statistics
                 WHERE fixture_id = ?
                 AND period = ?
                 ORDER BY metric_name
-            """, (str(fixture_id), period)).fetchall()
+            """, (
+                str(fixture_id),
+                period,
+            )).fetchall()
 
         else:
+
             rows = connection.execute("""
                 SELECT *
                 FROM match_statistics
                 WHERE fixture_id = ?
                 ORDER BY period, metric_name
-            """, (str(fixture_id),)).fetchall()
+            """, (
+                str(fixture_id),
+            )).fetchall()
 
     return [dict(row) for row in rows]
 
+
+# ==================================================
+# GET LIVE SNAPSHOTS
+# ==================================================
 
 def get_live_snapshots(
     fixture_id: str,
@@ -369,16 +450,24 @@ def get_live_snapshots(
     """Return recent snapshots for one live fixture."""
 
     with get_connection() as connection:
+
         rows = connection.execute("""
             SELECT *
             FROM live_snapshots
             WHERE fixture_id = ?
             ORDER BY captured_at DESC
             LIMIT ?
-        """, (str(fixture_id), limit)).fetchall()
+        """, (
+            str(fixture_id),
+            limit,
+        )).fetchall()
 
     return [dict(row) for row in rows]
 
+
+# ==================================================
+# DATABASE SUMMARY
+# ==================================================
 
 def get_database_summary():
     """Return basic database record counts."""
@@ -386,15 +475,18 @@ def get_database_summary():
     with get_connection() as connection:
 
         matches = connection.execute("""
-            SELECT COUNT(*) FROM historical_matches
+            SELECT COUNT(*)
+            FROM historical_matches
         """).fetchone()[0]
 
         statistics = connection.execute("""
-            SELECT COUNT(*) FROM match_statistics
+            SELECT COUNT(*)
+            FROM match_statistics
         """).fetchone()[0]
 
         snapshots = connection.execute("""
-            SELECT COUNT(*) FROM live_snapshots
+            SELECT COUNT(*)
+            FROM live_snapshots
         """).fetchone()[0]
 
     return {
@@ -404,5 +496,79 @@ def get_database_summary():
     }
 
 
-# Initialize the database when this module is imported.
+# ==================================================
+# ADDITIONAL DATA COVERAGE SUMMARY
+# ==================================================
+
+def get_statistics_coverage():
+    """Return available and missing records for each market."""
+
+    with get_connection() as connection:
+
+        total_matches = connection.execute("""
+            SELECT COUNT(*)
+            FROM historical_matches
+        """).fetchone()[0]
+
+        rows = connection.execute("""
+            SELECT
+                metric_name,
+                period,
+                COUNT(
+                    CASE
+                        WHEN home_value IS NOT NULL
+                        AND away_value IS NOT NULL
+                        THEN 1
+                    END
+                ) AS available
+            FROM match_statistics
+            GROUP BY metric_name, period
+        """).fetchall()
+
+    coverage = {}
+
+    combinations = [
+        ("corners", "full"),
+        ("corners", "first_half"),
+        ("yellow_cards", "full"),
+        ("yellow_cards", "first_half"),
+    ]
+
+    for metric, period in combinations:
+
+        matching = [
+            row for row in rows
+            if str(row["metric_name"]).strip().lower()
+            in (
+                ("corners", "corner kicks")
+                if metric == "corners"
+                else ("yellow_cards", "yellow cards")
+            )
+            and row["period"] == period
+        ]
+
+        available = sum(
+            row["available"] for row in matching
+        )
+
+        key = f"{metric}_{period}"
+
+        coverage[key] = {
+            "available": available,
+            "missing": max(0, total_matches - available),
+            "total": total_matches,
+            "percentage": (
+                round(available / total_matches * 100, 2)
+                if total_matches
+                else 0.0
+            ),
+        }
+
+    return coverage
+
+
+# ==================================================
+# INITIALIZE DATABASE
+# ==================================================
+
 initialize_database()
