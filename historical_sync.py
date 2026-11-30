@@ -1,4 +1,3 @@
-
 """Targeted historical statistics collection for today's fixtures."""
 
 from datetime import date
@@ -14,9 +13,18 @@ MAX_INSPECT_FIXTURES = 60
 MATCHES_PER_TEAM = 8
 
 COMPLETED_STATUSES = {
-    "finished", "complete", "completed", "ft", "full time",
-    "full_time", "match finished", "ended", "after extra time",
-    "aet", "penalties", "pen",
+    "finished",
+    "complete",
+    "completed",
+    "ft",
+    "full time",
+    "full_time",
+    "match finished",
+    "ended",
+    "after extra time",
+    "aet",
+    "penalties",
+    "pen",
 }
 
 TARGET_FIELDS = [
@@ -202,7 +210,7 @@ def sync_todays_fixture_history(
     dataset_by_id = _refresh_dataset()
     counts = _market_counts(selected_matches, dataset_by_id)
 
-    # This is a hard per-run limit enforced by api_client.
+    # Enforce a maximum of 200 requests during this sync operation.
     api_client.set_request_budget(MAX_API_REQUESTS)
     collector = StatisticsCollector(api_client)
 
@@ -314,4 +322,4 @@ def format_sync_report(report: Dict[str, Any]) -> str:
         lines.extend(["", "Errors:"])
         lines.extend(f"- {error}" for error in report["errors"])
 
-    return "\n".join(lines)
+    return "\n".join(lines) 
