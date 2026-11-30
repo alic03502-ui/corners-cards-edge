@@ -815,76 +815,76 @@ with data_tab:
 
     st.divider()
 
-    # HISTORICAL DATA SYNC
+        # HISTORICAL DATA SYNC
 
-st.subheader("Today's Teams — Historical Statistics Sync")
+    st.subheader("Today's Teams — Historical Statistics Sync")
 
-st.write(
-    "Collect missing statistics from the previous 8 completed "
-    "matches of each team playing today."
-)
-
-st.info(
-    "First fetch today's fixtures in the Fixtures tab. "
-    "This sync uses matches already stored in your database; "
-    "it does not import a broad historical date range."
-)
-
-st.warning(
-    "API safety limit: maximum 200 requests and 60 inspected "
-    "matches per run. Existing cached responses are reused."
-)
-
-if st.button(
-    "Sync Today's Teams' Previous 8 Matches",
-    type="primary",
-    use_container_width=True,
-    disabled=not api_key_configured,
-):
-
-    st.session_state.sync_error = None
-    st.session_state.sync_report = None
-
-    try:
-        with st.spinner(
-            "Checking today's teams and collecting missing statistics..."
-        ):
-            api_client = client_from_streamlit_secrets()
-
-            report = sync_todays_fixture_history(
-                api_client=api_client,
-                fixtures=st.session_state.api_fixtures,
-                matches_per_team=8,
-                max_inspect_fixtures=60,
-            )
-
-            st.session_state.sync_report = report
-
-    except Exception as error:
-        st.session_state.sync_error = str(error)
-
-if st.session_state.sync_error:
-    st.error(
-        "Historical synchronization failed: "
-        + st.session_state.sync_error
+    st.write(
+        "Collect missing statistics from the previous 8 completed "
+        "matches of each team playing today."
     )
 
-if st.session_state.sync_report is not None:
+    st.info(
+        "First fetch today's fixtures in the Fixtures tab. "
+        "This sync uses matches already stored in your database; "
+        "it does not import a broad historical date range."
+    )
 
-    report = st.session_state.sync_report
+    st.warning(
+        "API safety limit: maximum 200 requests and 60 inspected "
+        "matches per run. Existing cached responses are reused."
+    )
 
-    if report.get("success"):
-        st.success("Today's team history sync completed.")
-    else:
-        st.warning(
-            "Sync finished with errors, missing fixtures, "
-            "or an exhausted request budget."
+    if st.button(
+        "Sync Today's Teams' Previous 8 Matches",
+        type="primary",
+        use_container_width=True,
+        disabled=not api_key_configured,
+    ):
+
+        st.session_state.sync_error = None
+        st.session_state.sync_report = None
+
+        try:
+            with st.spinner(
+                "Checking today's teams and collecting missing statistics..."
+            ):
+                api_client = client_from_streamlit_secrets()
+
+                report = sync_todays_fixture_history(
+                    api_client=api_client,
+                    fixtures=st.session_state.api_fixtures,
+                    matches_per_team=8,
+                    max_inspect_fixtures=60,
+                )
+
+                st.session_state.sync_report = report
+
+        except Exception as error:
+            st.session_state.sync_error = str(error)
+
+    if st.session_state.sync_error:
+        st.error(
+            "Historical synchronization failed: "
+            + st.session_state.sync_error
         )
 
-    st.code(
-        format_sync_report(report),
-        language="text",
-    )
+    if st.session_state.sync_report is not None:
+
+        report = st.session_state.sync_report
+
+        if report.get("success"):
+            st.success("Today's team history sync completed.")
+        else:
+            st.warning(
+                "Sync finished with errors, missing fixtures, "
+                "or an exhausted request budget."
+            )
+
+        st.code(
+            format_sync_report(report),
+            language="text",
+        )
 
     # HISTORICAL DATA COVERAGE
 
