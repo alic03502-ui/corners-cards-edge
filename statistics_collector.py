@@ -1,5 +1,5 @@
 
-"""Collect corners and yellow cards, reusing cached API responses."""
+"""Collect corners and yellow cards with optional fresh API requests."""
 
 from typing import Any, Dict, List
 
@@ -26,10 +26,7 @@ class StatisticsCollector:
         self.api = api_client
 
     @staticmethod
-    def _extract_statistic_records(
-        payload: Any,
-        period: str,
-    ) -> List[Dict[str, Any]]:
+    def _extract_statistic_records(payload, period):
         extracted = extract_statistics(payload, period=period)
         unique = {}
 
@@ -60,16 +57,18 @@ class StatisticsCollector:
         return list(unique.values())
 
     @staticmethod
-    def _extract_card_records(
-        events_payload: Any,
-        period: str,
-    ) -> List[Dict[str, Any]]:
-        identified = extract_yellow_cards_from_events(events_payload)
+    def _extract_card_records(events_payload, period):
+        identified = extract_yellow_cards_from_events(
+            events_payload
+        )
 
         if not identified:
             return []
 
-        counts = count_yellow_cards(events_payload, period=period)
+        counts = count_yellow_cards(
+            events_payload,
+            period=period,
+        )
 
         if counts["home"] is None or counts["away"] is None:
             return []
@@ -82,15 +81,17 @@ class StatisticsCollector:
 
     def _get_statistics_payload(
         self,
-        fixture_id: str,
-        period: str,
+        fixture_id,
+        period,
+        force_refresh=False,
     ):
-        cached = get_raw_api_response(
-            fixture_id, period, "statistics"
-        )
+        if not force_refresh:
+            cached = get_raw_api_response(
+                fixture_id, period, "statistics"
+            )
 
-        if cached is not None:
-            return cached, True
+            if cached is not None:
+                return cached, True
 
         payload = self.api.get_fixture_statistics(
             fixture_id,
@@ -103,13 +104,18 @@ class StatisticsCollector:
 
         return payload, False
 
-    def _get_events_payload(self, fixture_id: str):
-        cached = get_raw_api_response(
-            fixture_id, "full", "events"
-        )
+    def _get_events_payload(
+        self,
+        fixture_id,
+        force_refresh=False,
+    ):
+        if not force_refresh:
+            cached = get_raw_api_response(
+                fixture_id, "full", "events"
+            )
 
-        if cached is not None:
-            return cached, True
+            if cached is not None:
+                return cached, True
 
         payload = self.api.get_fixture_events(fixture_id)
 
@@ -121,11 +127,11 @@ class StatisticsCollector:
 
     def collect_period(
         self,
-        fixture_id: str,
-        period: str,
-        events_cache: Dict[str, Any],
-    ) -> Dict[str, Any]:
-
+        fixture_id,
+        period,
+        events_cache,
+        force_refresh=False,
+    ):
         report = {
             "fixture_id": str(fixture_id),
             "period": period,
@@ -139,14 +145,18 @@ class StatisticsCollector:
         }
 
         if period not in self.PERIODS:
-            report["errors"].append(f"Unsupported period: {period}")
+            report["errors"].append(
+                f"Unsupported period: {period}"
+            )
             return report
 
         statistic_records = []
 
         try:
             payload, cache_used = self._get_statistics_payload(
-                str(fixture_id), period
+                str(fixture_id),
+                period,
+                force_refresh=force_refresh,
             )
 
             report["statistics_received"] = True
@@ -163,34 +173,58 @@ class StatisticsCollector:
                     statistics=statistic_records,
                 )
 
-                saved = {item["name"] for item in statistic_records}
+                saved = {
+                    item["name"] for item in statistic_records
+                }
+
                 report["corners_saved"] = "corners" in saved
-                report["yellow_cards_saved"] = "yellow_cards" in saved
+
+                report["yellow_cards_saved"] = (
+                    "yellow_cards" in saved
+                    and any(
+                        item["name"] == "yellow_cards"
+                        and item["home"] is not None
+                        and item["away"] is not None
+                        for item in statistic_records
+                    )
+                )
 
         except GoalAPIError as exc:
-            report["errors"].append(f"Statistics API error: {exc}")
+            report["errors"].append(
+                f"Statistics API error: {exc}"
+            )
         except Exception as exc:
-            report["errors"].append(f"Statistics error: {exc}")
+            report["errors"].append(
+                f"Statistics error: {exc}"
+            )
 
-        has_cards = any(
+        has_complete_cards = any(
             item.get("name") == "yellow_cards"
+            and item.get("home") is not None
+            and item.get("away") is not None
             for item in statistic_records
         )
 
-        if not has_cards:
+        if not has_complete_cards:
             report["events_fallback_used"] = True
 
             try:
                 if not events_cache.get("loaded"):
-                    events_payload, cache_used = self._get_events_payload(
-                        str(fixture_id)
+                    events_payload, cache_used = (
+                        self._get_events_payload(
+                            str(fixture_id),
+                            force_refresh=force_refresh,
+                        )
                     )
+
                     events_cache["payload"] = events_payload
                     events_cache["loaded"] = True
                     events_cache["cache_used"] = cache_used
                 else:
                     events_payload = events_cache.get("payload")
-                    cache_used = events_cache.get("cache_used", False)
+                    cache_used = events_cache.get(
+                        "cache_used", False
+                    )
 
                 report["events_cache_used"] = cache_used
 
@@ -208,13 +242,21 @@ class StatisticsCollector:
                         report["yellow_cards_saved"] = True
 
             except GoalAPIError as exc:
-                report["errors"].append(f"Events API error: {exc}")
+                report["errors"].append(
+                    f"Events API error: {exc}"
+                )
             except Exception as exc:
-                report["errors"].append(f"Events error: {exc}")
+                report["errors"].append(
+                    f"Events error: {exc}"
+                )
 
         return report
 
-    def collect_fixture(self, fixture_id: str) -> Dict[str, Any]:
+    def collect_fixture(
+        self,
+        fixture_id,
+        force_refresh=False,
+    ):
         if not fixture_id:
             return {
                 "success": False,
@@ -223,7 +265,11 @@ class StatisticsCollector:
                 "errors": ["fixture_id is required."],
             }
 
-        events_cache = {"loaded": False, "payload": None}
+        events_cache = {
+            "loaded": False,
+            "payload": None,
+        }
+
         report = {
             "success": True,
             "fixture_id": str(fixture_id),
@@ -233,11 +279,16 @@ class StatisticsCollector:
 
         for period in ("full", "first_half"):
             result = self.collect_period(
-                str(fixture_id), period, events_cache
+                str(fixture_id),
+                period,
+                events_cache,
+                force_refresh=force_refresh,
             )
+
             report["periods"][period] = result
             report["errors"].extend(result["errors"])
 
         report["success"] = not report["errors"]
+
         return report
     
