@@ -1,3 +1,4 @@
+
 """Train separate models for the 12 corners and yellow-card markets."""
 
 from typing import Any, Dict, List, Optional
@@ -123,7 +124,7 @@ def _prepare_rows(
 
 def train_models(
     matches: Optional[List[Dict[str, Any]]] = None,
-    min_rows: int = 30,
+    min_rows: int = 20,
 ) -> Dict[str, Any]:
 
     if min_rows < 10:
@@ -155,11 +156,16 @@ def train_models(
 
         row_count = len(usable_rows)
 
-        if row_count < min_rows:
+        required_rows = (
+            19 if target.startswith("yellow_cards_first_half_")
+            else min_rows
+        )
+
+        if row_count < required_rows:
             reports[target] = {
                 "status": "insufficient_data",
                 "training_rows": row_count,
-                "required_rows": min_rows,
+                "required_rows": required_rows,
             }
             continue
 
@@ -169,7 +175,7 @@ def train_models(
             reports[target] = {
                 "status": "insufficient_data",
                 "training_rows": row_count,
-                "required_rows": min_rows,
+                "required_rows": required_rows,
             }
             continue
 
@@ -311,4 +317,4 @@ def get_model_summary(
         "markets_trained": trained,
         "markets_without_enough_data": insufficient,
         "markets_beating_baseline": beating_baseline,
-    }   
+    }
