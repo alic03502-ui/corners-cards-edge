@@ -3,82 +3,70 @@ import streamlit as st
 from datetime import date
 
 from api_client import client_from_streamlit_secrets
+from automatic_history import fetch_and_store_team_history
 from data_manager import (
     get_database_summary,
     get_historical_matches,
+    get_statistics_coverage,
 )
-from dataset_builder import get_dataset_summary
-from historical_sync import (
-    sync_todays_fixture_history,
-    format_sync_report,
-)
-from statistical_engine import (
-    analyze_fixture,
-    market_probabilities,
-)
+from statistical_engine import analyze_fixture, market_probabilities
 
 
-# ==================================================
-# PAGE CONFIGURATION
-# ==================================================
+# =========================================================
+# PAGE
+# =========================================================
 
 st.set_page_config(
     page_title="Corners & Cards Edge",
     page_icon="⚽",
     layout="wide",
-    initial_sidebar_state="expanded",
 )
 
 st.title("⚽ Corners & Cards Edge")
 st.caption(
-    "Historical statistical analysis for football corners "
-    "and yellow-card markets"
+    "Automatic historical-data collection and statistical "
+    "analysis for football corners and yellow cards."
 )
 
 
-# ==================================================
+# =========================================================
 # SESSION STATE
-# ==================================================
+# =========================================================
 
-defaults = {
-    "sync_report": None,
-    "sync_error": None,
-    "api_fixtures": [],
-    "api_fixtures_error": None,
-    "api_fixtures_source": None,
-    "selected_api_fixture": None,
-    "prediction_result": None,
-    "prediction_error": None,
-    "prediction_fixture_id": None,
-    "diagnostic_results": None,
-    "diagnostic_error": None,
+DEFAULTS = {
+    "fixtures": [],
+    "fixtures_error": None,
+    "fixtures_source": None,
+    "selected_fixture": None,
+    "analysis": None,
+    "history_report": None,
+    "analysis_error": None,
+    "analysis_fixture_id": None,
 }
 
-for key, value in defaults.items():
+for key, value in DEFAULTS.items():
     if key not in st.session_state:
         st.session_state[key] = value
 
 
-# ==================================================
-# API KEY CHECK
-# ==================================================
+# =========================================================
+# API CONNECTION
+# =========================================================
 
-api_key_configured = False
+api_ready = False
 
 try:
     client_from_streamlit_secrets()
-    api_key_configured = True
+    api_ready = True
 except Exception:
-    pass
+    api_ready = False
 
 
-# ==================================================
+# =========================================================
 # HELPERS
-# ==================================================
+# =========================================================
 
-def get_value(data, *keys):
-    """Return the first available non-empty dictionary value."""
-
+def first_value(data, *keys):
     if not isinstance(data, dict):
         return None
 
@@ -91,14 +79,16 @@ def get_value(data, *keys):
     return None
 
 
-def get_team_name(value):
-    """Handle either a team name or a nested team object."""
-
+def team_name(value):
     if isinstance(value, dict):
         return (
-            value.get("name")
-            or value.get("teamName")
-            or value.get("shortName")
+            first_value(
+                value,
+                "name",
+                "teamName",
+                "shortName",
+                "title",
+            )
             or "Unknown"
         )
 
@@ -108,111 +98,71 @@ def get_team_name(value):
     return str(value)
 
 
-def normalize_fixture(fixture):
-    """Convert API fixture fields into one consistent structure."""
-
-    if not isinstance(fixture, dict):
+def normalize_fixture(item):
+    if not isinstance(item, dict):
         return None
 
-    home = get_value(
-        fixture,
+    home = first_value(
+        item,
         "homeTeam",
         "homeTeamName",
         "home_team",
         "home",
     )
 
-    away = get_value(
-        fixture,
+    away = first_value(
+        item,
         "awayTeam",
         "awayTeamName",
         "away_team",
         "away",
     )
 
-    league = get_value(
-        fixture,
-        "leagueName",
-        "league",
-        "competition",
+    fixture_id = first_value(
+        item,
+        "id",
+        "fixtureId",
+        "matchId",
     )
 
-    country = get_value(
-        fixture,
-        "countryName",
-        "country",
-    )
-
-    kickoff = get_value(
-        fixture,
+    kickoff = first_value(
+        item,
         "kickoffUtc",
         "matchDate",
         "date",
         "fixtureDate",
     )
 
-    fixture_id = get_value(
-        fixture,
-        "id",
-        "fixtureId",
-        "matchId",
+    league = first_value(
+        item,
+        "leagueName",
+        "league",
+        "competition",
     )
 
-    score = fixture.get("score", {})
-
-    if not isinstance(score, dict):
-        score = {}
-
-    home_score = get_value(
-        fixture,
-        "homeScore",
-        "homeTeamScore",
+    status = first_value(
+        item,
+        "matchStatus",
+        "status",
     )
-
-    away_score = get_value(
-        fixture,
-        "awayScore",
-        "awayTeamScore",
-    )
-
-    if home_score is None:
-        home_score = score.get("home")
-
-    if away_score is None:
-        away_score = score.get("away")
 
     return {
         "fixture_id": str(fixture_id or ""),
-        "home_team": get_team_name(home),
-        "away_team": get_team_name(away),
-        "league": get_team_name(league),
-        "country": get_team_name(country),
+        "home_team": team_name(home),
+        "away_team": team_name(away),
         "kickoff": str(kickoff or "Unknown"),
-        "status": str(
-            get_value(fixture, "matchStatus", "status") or "Unknown"
-        ),
-        "minute": get_value(
-            fixture,
-            "matchMinute",
-            "matchElapsed",
-            "minute",
-        ),
-        "home_score": home_score,
-        "away_score": away_score,
-        "raw": fixture,
+        "league": team_name(league),
+        "status": str(status or "Unknown"),
+        "raw": item,
     }
 
 
 def extract_fixture_list(payload):
-    """Extract fixtures from the API response."""
-
     if isinstance(payload, list):
         return payload
 
     if not isinstance(payload, dict):
-        raise ValueError(
-            "API response is not a JSON object or list."
-        )
+        raise ValueError("Unexpected fixture API response.")
 
     data = payload.get("data")
 
@@ -224,20 +174,21 @@ def extract_fixture_list(payload):
             if isinstance(data.get(key), list):
                 return data[key]
 
+    for key in ("fixtures", "items", "matches", "results"):
+        if isinstance(payload.get(key), list):
+            return payload[key]
+
     if data is None and payload.get("success") is True:
         return []
 
     raise ValueError(
-        "Could not find a fixture list in the API response. "
-        "Inspect the raw response to verify its structure."
+        "Could not locate the fixture list in the API response."
     )
 
 
 def fetch_all_date_fixtures(api_client, selected_date):
     """
-    Fetch all available fixtures for a date using pagination.
-
-    Maximum: 20 pages of 100 fixtures.
+    Fetch fixtures using the existing 100-item pagination.
     """
 
     endpoint = f"/fixtures/date/{selected_date.isoformat()}"
@@ -245,11 +196,10 @@ def fetch_all_date_fixtures(api_client, selected_date):
     page_size = 100
     max_pages = 20
 
-    all_fixtures = []
+    fixtures = []
     seen_ids = set()
 
     for page_number in range(max_pages):
-
         offset = page_number * page_size
 
         payload = api_client.get(
@@ -260,18 +210,17 @@ def fetch_all_date_fixtures(api_client, selected_date):
             },
         )
 
-        page_fixtures = extract_fixture_list(payload)
+        page = extract_fixture_list(payload)
 
-        if not page_fixtures:
+        if not page:
             break
 
-        for fixture in page_fixtures:
-
-            if not isinstance(fixture, dict):
+        for item in page:
+            if not isinstance(item, dict):
                 continue
 
-            fixture_id = get_value(
-                fixture,
+            fixture_id = first_value(
+                item,
                 "id",
                 "fixtureId",
                 "matchId",
@@ -285,7 +234,7 @@ def fetch_all_date_fixtures(api_client, selected_date):
 
                 seen_ids.add(fixture_id)
 
-            all_fixtures.append(fixture)
+            fixtures.append(item)
 
         pagination = payload.get("pagination", {})
 
@@ -297,38 +246,22 @@ def fetch_all_date_fixtures(api_client, selected_date):
         if has_more is False:
             break
 
-        if has_more is None and len(page_fixtures) < page_size:
+        if has_more is None and len(page) < page_size:
             break
 
-    return all_fixtures
+    return fixtures
 
 
-def market_label(target):
-    """Convert a statistical engine target into a readable label."""
+def fixture_date(fixture):
+    value = str(fixture.get("kickoff") or "").strip()
 
-    if target.startswith("yellow_cards_"):
-        metric = "Yellow cards"
-        remaining = target[len("yellow_cards_"):]
-    elif target.startswith("corners_"):
-        metric = "Corners"
-        remaining = target[len("corners_"):]
-    else:
-        return target
+    if len(value) < 10:
+        return None
 
-    period_part, side = remaining.rsplit("_", 1)
-
-    period_name = {
-        "full": "Full match",
-        "first_half": "First half",
-    }.get(period_part, period_part)
-
-    side_name = {
-        "total": "Total",
-        "home": "Home team",
-        "away": "Away team",
-    }.get(side, side)
-
-    return f"{period_name} {side_name} {metric}"
+    try:
+        return date.fromisoformat(value[:10]).isoformat()
+    except ValueError:
+        return None
 
 
 def fixture_label(fixture):
@@ -338,361 +271,649 @@ def fixture_label(fixture):
     )
 
 
-def safe_date_from_kickoff(kickoff):
-    """Extract a YYYY-MM-DD date from a fixture kickoff value."""
-
-    if not kickoff or kickoff == "Unknown":
-        return None
-
-    value = str(kickoff).strip()
-
-    if len(value) < 10:
-        return None
-
-    date_value = value[:10]
-
-    try:
-        date.fromisoformat(date_value)
-        return date_value
-    except ValueError:
-        return None
+def market_key(metric, period, side):
+    return f"{metric}_{period}_{side}"
 
 
-def format_expected(value):
+def display_market_name(metric, period, side):
+    metric_name = (
+        "Corners" if metric == "corners" else "Yellow cards"
+    )
+
+    period_name = (
+        "Full match" if period == "full" else "First half"
+    )
+
+    side_name = {
+        "total": "Total",
+        "home": "Home team",
+        "away": "Away team",
+    }[side]
+
+    return f"{period_name} · {side_name} · {metric_name}"
+
+
+def show_expected(value):
     if value is None:
         return "Unavailable"
 
-    return round(float(value), 2)
+    return f"{float(value):.2f}"
 
 
-# ==================================================
-# LOAD STORED MATCHES
-# ==================================================
-
-try:
-    stored_matches = get_historical_matches(limit=1000)
-except Exception as error:
-    stored_matches = []
-    st.error(f"Could not load stored matches: {error}")
-
-
-# ==================================================
+# =========================================================
 # SIDEBAR
-# ==================================================
+# =========================================================
 
 with st.sidebar:
+    st.header("Settings")
 
-    st.header("Match filters")
-
-    match_mode = st.radio(
-        "Prediction mode",
-        ["Pre-match", "Live"],
-        horizontal=True,
+    selected_date = st.date_input(
+        "Fixture date",
+        value=date.today(),
     )
 
-    market_family = st.selectbox(
-        "Market",
-        ["Corners", "Yellow cards"],
-    )
-
-    period = st.selectbox(
-        "Match period",
-        ["Full match", "First half"],
-    )
-
-    team_scope = st.selectbox(
-        "Team scope",
-        ["Total", "Home team", "Away team"],
+    matches_per_team = st.selectbox(
+        "Recent matches per team",
+        options=[5, 8, 10],
+        index=2,
     )
 
     st.divider()
 
-    st.caption("GOAL API connection")
+    st.subheader("GOAL API")
 
-    if api_key_configured:
+    if api_ready:
         st.success("API key configured")
     else:
-        st.warning("API key missing")
+        st.error("API key not configured")
 
     st.caption(
-        "API requests are made only when you press a fetch, "
-        "sync or diagnostic button."
+        "Automatic history collection has a maximum local "
+        "request budget of 200 requests per analysis."
+    )
+
+    st.caption(
+        "The app does not train a machine-learning model."
     )
 
 
-# ==================================================
-# OVERVIEW
-# ==================================================
+# =========================================================
+# DATABASE OVERVIEW
+# =========================================================
 
-col1, col2, col3 = st.columns(3)
+try:
+    database_summary = get_database_summary()
+    coverage = get_statistics_coverage()
+except Exception as error:
+    database_summary = {}
+    coverage = {}
+    st.error(f"Database error: {error}")
 
-col1.metric("Market", market_family)
-col2.metric("Mode", match_mode)
-col3.metric("Selection", f"{period} · {team_scope}")
+
+overview = st.columns(3)
+
+overview[0].metric(
+    "Stored matches",
+    database_summary.get("historical_matches", 0),
+)
+
+overview[1].metric(
+    "Statistics records",
+    database_summary.get("statistics_records", 0),
+)
+
+overview[2].metric(
+    "Live snapshots",
+    database_summary.get("live_snapshots", 0),
+)
 
 st.divider()
 
 
-# ==================================================
-# MAIN TABS
-# ==================================================
+# =========================================================
+# FIXTURE RETRIEVAL
+# =========================================================
 
-fixtures_tab, predictions_tab, data_tab = st.tabs(
-    ["Fixtures", "Predictions", "Data & Statistics"]
+st.header("1. Today's fixtures")
+
+st.write(
+    "Choose a date and retrieve the available fixtures "
+    "from GOAL API."
 )
 
+if st.button(
+    "Fetch fixtures",
+    type="primary",
+    use_container_width=True,
+    disabled=not api_ready,
+):
+    st.session_state.fixtures = []
+    st.session_state.fixtures_error = None
+    st.session_state.selected_fixture = None
+    st.session_state.analysis = None
+    st.session_state.history_report = None
+    st.session_state.analysis_error = None
+    st.session_state.analysis_fixture_id = None
 
-# ==================================================
-# FIXTURES TAB
-# ==================================================
+    try:
+        api_client = client_from_streamlit_secrets()
 
-with fixtures_tab:
+        with st.spinner("Retrieving fixtures..."):
+            raw_fixtures = fetch_all_date_fixtures(
+                api_client,
+                selected_date,
+            )
 
-    st.subheader("GOAL API Fixtures")
-
-    st.write(
-        "Retrieve live matches or all available fixtures "
-        "for a selected date."
-    )
-
-    if match_mode == "Live":
-
-        st.info(
-            "Live mode retrieves matches currently in play. "
-            "The statistical engine still uses historical "
-            "pre-match data; it does not yet adjust for live match state."
-        )
-
-        fetch_label = "Fetch Live Fixtures"
-        selected_date = None
-
-    else:
-
-        selected_date = st.date_input(
-            "Fixture date",
-            value=date.today(),
-            key="api_fixture_date",
-        )
-
-        fetch_label = "Fetch Fixtures for Selected Date"
-
-    if st.button(
-        fetch_label,
-        type="primary",
-        use_container_width=True,
-        disabled=not api_key_configured,
-    ):
-
-        st.session_state.api_fixtures = []
-        st.session_state.api_fixtures_error = None
-        st.session_state.selected_api_fixture = None
-        st.session_state.prediction_result = None
-        st.session_state.prediction_error = None
-        st.session_state.prediction_fixture_id = None
-
-        try:
-
-            with st.spinner("Connecting to GOAL API..."):
-
-                api_client = client_from_streamlit_secrets()
-
-                if match_mode == "Live":
-
-                    payload = api_client.get_live_fixtures()
-                    raw_fixtures = extract_fixture_list(payload)
-                    source = "Live fixtures endpoint"
-
-                else:
-
-                    raw_fixtures = fetch_all_date_fixtures(
-                        api_client,
-                        selected_date,
-                    )
-
-                    source = (
-                        "All available fixtures for "
-                        f"{selected_date.isoformat()}"
-                    )
-
-                normalized = [
-                    normalize_fixture(item)
-                    for item in raw_fixtures
-                ]
-
-                normalized = [
-                    item for item in normalized
-                    if item is not None
-                ]
-
-                st.session_state.api_fixtures = normalized
-                st.session_state.api_fixtures_source = source
-
-        except Exception as error:
-
-            st.session_state.api_fixtures_error = str(error)
-
-    if st.session_state.api_fixtures_error:
-
-        st.error(
-            "Fixture retrieval failed: "
-            + st.session_state.api_fixtures_error
-        )
-
-        st.info(
-            "Check the API key, endpoint response and account access. "
-            "Do not paste your API key into this chat."
-        )
-
-    fixtures = st.session_state.api_fixtures
-
-    if fixtures:
-
-        st.success(
-            f"Retrieved {len(fixtures)} fixtures successfully."
-        )
-
-        st.caption(
-            f"Source: {st.session_state.api_fixtures_source}"
-        )
-
-        table_rows = []
-
-        for fixture in fixtures:
-
-            score = "—"
-
-            if (
-                fixture["home_score"] is not None
-                or fixture["away_score"] is not None
-            ):
-                score = (
-                    f"{fixture['home_score'] if fixture['home_score'] is not None else 0}"
-                    f" - "
-                    f"{fixture['away_score'] if fixture['away_score'] is not None else 0}"
-                )
-
-            table_rows.append({
-                "Kickoff": fixture["kickoff"],
-                "Home": fixture["home_team"],
-                "Score": score,
-                "Away": fixture["away_team"],
-                "Competition": fixture["league"],
-                "Status": fixture["status"],
-                "Minute": fixture["minute"] or "—",
-            })
-
-        st.dataframe(
-            table_rows,
-            use_container_width=True,
-            hide_index=True,
-        )
-
-        valid_fixtures = [
-            fixture for fixture in fixtures
-            if fixture["fixture_id"]
+        normalized = [
+            normalize_fixture(item)
+            for item in raw_fixtures
         ]
 
-        if valid_fixtures:
+        normalized = [
+            item for item in normalized
+            if item is not None and item["fixture_id"]
+        ]
 
-            fixture_ids = [
-                fixture["fixture_id"]
-                for fixture in valid_fixtures
-            ]
-
-            selected_id = st.selectbox(
-                "Select a fixture",
-                options=fixture_ids,
-                format_func=lambda fixture_id: fixture_label(
-                    next(
-                        item for item in valid_fixtures
-                        if item["fixture_id"] == fixture_id
-                    )
-                ),
-                key="api_selected_fixture_id",
-            )
-
-            selected_fixture = next(
-                item for item in valid_fixtures
-                if item["fixture_id"] == selected_id
-            )
-
-            previous_id = None
-
-            if st.session_state.selected_api_fixture:
-                previous_id = (
-                    st.session_state.selected_api_fixture.get("fixture_id")
-                )
-
-            st.session_state.selected_api_fixture = selected_fixture
-
-            if previous_id != selected_id:
-                st.session_state.prediction_result = None
-                st.session_state.prediction_error = None
-                st.session_state.prediction_fixture_id = None
-
-            st.divider()
-            st.subheader("Selected fixture")
-
-            home_col, vs_col, away_col = st.columns([2, 1, 2])
-
-            with home_col:
-                st.markdown("**HOME**")
-                st.subheader(selected_fixture["home_team"])
-
-            with vs_col:
-                st.markdown(" ")
-                st.subheader("VS")
-
-            with away_col:
-                st.markdown("**AWAY**")
-                st.subheader(selected_fixture["away_team"])
-
-            info1, info2, info3 = st.columns(3)
-
-            info1.metric(
-                "Competition",
-                selected_fixture["league"],
-            )
-
-            info2.metric(
-                "Status",
-                selected_fixture["status"],
-            )
-
-            info3.metric(
-                "Kickoff",
-                selected_fixture["kickoff"],
-            )
-
-            with st.expander("Raw fixture data"):
-                st.json(selected_fixture["raw"])
-
-        else:
-
-            st.warning(
-                "Fixtures were returned, but no fixture IDs were found. "
-                "Inspect the raw API response."
-            )
-
-        with st.expander("API response summary"):
-            st.write("Fixtures received:", len(fixtures))
-            st.write("Endpoint:", st.session_state.api_fixtures_source)
-
-    elif not st.session_state.api_fixtures_error:
-
-        st.info(
-            "No API fixtures loaded yet. Press the fetch button above."
+        st.session_state.fixtures = normalized
+        st.session_state.fixtures_source = (
+            selected_date.isoformat()
         )
 
-    if stored_matches:
+    except Exception as error:
+        st.session_state.fixtures_error = str(error)
 
-        with st.expander("Previously imported historical matches"):
 
-            st.caption(
-                f"{len(stored_matches)} stored matches available "
-                "in this database view."
+if st.session_state.fixtures_error:
+    st.error(
+        "Could not retrieve fixtures: "
+        + st.session_state.fixtures_error
+    )
+
+
+fixtures = st.session_state.fixtures
+
+if fixtures:
+    st.success(f"{len(fixtures)} fixtures retrieved.")
+
+    st.caption(
+        f"Fixture date: {st.session_state.fixtures_source}"
+    )
+
+    fixture_rows = [
+        {
+            "Kickoff": item["kickoff"],
+            "Home": item["home_team"],
+            "Away": item["away_team"],
+            "Competition": item["league"],
+            "Status": item["status"],
+        }
+        for item in fixtures
+    ]
+
+    st.dataframe(
+        fixture_rows,
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    selected_id = st.selectbox(
+        "Select a match",
+        options=[item["fixture_id"] for item in fixtures],
+        format_func=lambda value: fixture_label(
+            next(
+                item for item in fixtures
+                if item["fixture_id"] == value
+            )
+        ),
+        key="selected_fixture_id",
+    )
+
+    selected_fixture = next(
+        item for item in fixtures
+        if item["fixture_id"] == selected_id
+    )
+
+    previous = st.session_state.selected_fixture
+
+    if (
+        previous is None
+        or previous.get("fixture_id") != selected_id
+    ):
+        st.session_state.analysis = None
+        st.session_state.history_report = None
+        st.session_state.analysis_error = None
+        st.session_state.analysis_fixture_id = None
+
+    st.session_state.selected_fixture = selected_fixture
+
+    st.subheader("Selected match")
+
+    home_col, vs_col, away_col = st.columns([2, 1, 2])
+
+    with home_col:
+        st.caption("HOME")
+        st.subheader(selected_fixture["home_team"])
+
+    with vs_col:
+        st.caption(" ")
+        st.subheader("VS")
+
+    with away_col:
+        st.caption("AWAY")
+        st.subheader(selected_fixture["away_team"])
+
+    st.write(
+        f"**Competition:** {selected_fixture['league']}  \n"
+        f"**Kickoff:** {selected_fixture['kickoff']}  \n"
+        f"**Status:** {selected_fixture['status']}"
+    )
+
+else:
+    st.info("Fetch fixtures to select a match.")
+
+
+# =========================================================
+# AUTOMATIC HISTORY + ANALYSIS
+# =========================================================
+
+st.divider()
+st.header("2. Collect history and analyze")
+
+selected_fixture = st.session_state.selected_fixture
+
+if selected_fixture is None:
+    st.info("Fetch fixtures and select a match first.")
+
+else:
+    selected_kickoff_date = fixture_date(selected_fixture)
+
+    st.write(
+        f"**{selected_fixture['home_team']} "
+        f"vs {selected_fixture['away_team']}**"
+    )
+
+    if selected_kickoff_date is None:
+        st.error(
+            "The selected fixture has no valid date. "
+            "Analysis cannot safely exclude future matches."
+        )
+
+    else:
+        st.caption(
+            f"Historical cutoff date: {selected_kickoff_date}. "
+            "Only matches before this date should be used."
+        )
+
+        st.write(
+            "When you start, the app will attempt to retrieve "
+            f"the last {matches_per_team} completed results for "
+            "each team, collect available match statistics, "
+            "save them, and calculate the predictions."
+        )
+
+        if st.button(
+            "Collect data and analyze match",
+            type="primary",
+            use_container_width=True,
+            disabled=not api_ready,
+        ):
+            st.session_state.analysis = None
+            st.session_state.history_report = None
+            st.session_state.analysis_error = None
+            st.session_state.analysis_fixture_id = None
+
+            try:
+                api_client = client_from_streamlit_secrets()
+
+                with st.spinner(
+                    "Retrieving team history and match statistics. "
+                    "Please wait..."
+                ):
+                    history_report = fetch_and_store_team_history(
+                        api_client=api_client,
+                        selected_fixture=selected_fixture,
+                        target_date=selected_kickoff_date,
+                        matches_per_team=matches_per_team,
+                        request_budget=200,
+                    )
+
+                st.session_state.history_report = history_report
+
+                with st.spinner(
+                    "Calculating statistical predictions..."
+                ):
+                    result = analyze_fixture(
+                        home_team=selected_fixture["home_team"],
+                        away_team=selected_fixture["away_team"],
+                        kickoff_date=selected_kickoff_date,
+                    )
+
+                st.session_state.analysis = result
+                st.session_state.analysis_fixture_id = (
+                    selected_fixture["fixture_id"]
+                )
+
+            except Exception as error:
+                st.session_state.analysis_error = str(error)
+
+
+# =========================================================
+# HISTORY COLLECTION REPORT
+# =========================================================
+
+history_report = st.session_state.history_report
+
+if (
+    history_report
+    and st.session_state.analysis_fixture_id
+    == (selected_fixture or {}).get("fixture_id")
+):
+    st.subheader("Automatic history report")
+
+    report_cols = st.columns(4)
+
+    report_cols[0].metric(
+        "Results received",
+        history_report.get("results_received", 0),
+    )
+
+    report_cols[1].metric(
+        "Matches saved",
+        history_report.get("matches_saved", 0),
+    )
+
+    report_cols[2].metric(
+        "Statistics attempted",
+        history_report.get("statistics_attempted", 0),
+    )
+
+    report_cols[3].metric(
+        "Matches with statistics",
+        history_report.get("statistics_with_data", 0),
+    )
+
+    request_cols = st.columns(2)
+
+    request_cols[0].metric(
+        "API requests used",
+        history_report.get("requests_used", 0),
+    )
+
+    request_cols[1].metric(
+        "API requests remaining",
+        history_report.get("requests_remaining", 0),
+    )
+
+    errors = history_report.get("errors", [])
+
+    if errors:
+        with st.expander(
+            f"Collection warnings and errors ({len(errors)})"
+        ):
+            for message in errors:
+                st.warning(message)
+
+    else:
+        st.success(
+            "The history collection completed without reported errors."
+        )
+
+
+# =========================================================
+# PREDICTIONS
+# =========================================================
+
+if st.session_state.analysis_error:
+    st.error(
+        "Analysis failed: "
+        + st.session_state.analysis_error
+    )
+
+
+analysis = st.session_state.analysis
+
+if (
+    analysis
+    and st.session_state.analysis_fixture_id
+    == (selected_fixture or {}).get("fixture_id")
+):
+    st.divider()
+    st.header("3. Statistical predictions")
+
+    st.write(
+        f"**{analysis['home_team']} vs "
+        f"{analysis['away_team']}**"
+    )
+
+    st.metric(
+        "Evidence level",
+        analysis.get("reliability", "Unknown"),
+    )
+
+    st.caption(
+        f"Completed historical matches in database: "
+        f"{analysis.get('historical_matches_in_database', 0)}"
+    )
+
+    predictions = analysis.get("predictions", {})
+
+    rows = []
+
+    for metric in ("corners", "yellow_cards"):
+        for period_value in ("full", "first_half"):
+            for side in ("total", "home", "away"):
+                key = market_key(
+                    metric,
+                    period_value,
+                    side,
+                )
+
+                item = predictions.get(key, {})
+
+                expected = item.get("expected")
+
+                rows.append({
+                    "Market": display_market_name(
+                        metric,
+                        period_value,
+                        side,
+                    ),
+                    "Expected": show_expected(expected),
+                    "Status": (
+                        "Calculated"
+                        if item.get("status") == "calculated"
+                        else "Insufficient data"
+                    ),
+                    "Home sample": item.get("sample_home", 0),
+                    "Away sample": item.get("sample_away", 0),
+                })
+
+    st.dataframe(
+        rows,
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    st.subheader("Over / Under probability")
+
+    metric_choice = st.selectbox(
+        "Market",
+        ["Corners", "Yellow cards"],
+        key="prob_metric",
+    )
+
+    period_choice = st.selectbox(
+        "Period",
+        ["Full match", "First half"],
+        key="prob_period",
+    )
+
+    side_choice = st.selectbox(
+        "Selection",
+        ["Total", "Home team", "Away team"],
+        key="prob_side",
+    )
+
+    metric_value = (
+        "corners"
+        if metric_choice == "Corners"
+        else "yellow_cards"
+    )
+
+    period_value = (
+        "full"
+        if period_choice == "Full match"
+        else "first_half"
+    )
+
+    side_value = {
+        "Total": "total",
+        "Home team": "home",
+        "Away team": "away",
+    }[side_choice]
+
+    selected_key = market_key(
+        metric_value,
+        period_value,
+        side_value,
+    )
+
+    selected_prediction = predictions.get(
+        selected_key,
+        {},
+    )
+
+    expected = selected_prediction.get("expected")
+
+    if (
+        selected_prediction.get("status") == "calculated"
+        and expected is not None
+    ):
+        line = st.number_input(
+            "Market line",
+            min_value=0.5,
+            max_value=30.5,
+            value=8.5 if metric_value == "corners" else 3.5,
+            step=0.5,
+        )
+
+        try:
+            probabilities = market_probabilities(
+                expected=float(expected),
+                alpha=float(
+                    selected_prediction.get("alpha", 0.0)
+                ),
+                line=line,
             )
 
+            prob_cols = st.columns(3)
+
+            prob_cols[0].metric(
+                "Expected count",
+                f"{float(expected):.2f}",
+            )
+
+            prob_cols[1].metric(
+                "Over probability",
+                f"{probabilities['over'] * 100:.1f}%",
+            )
+
+            prob_cols[2].metric(
+                "Under probability",
+                f"{probabilities['under'] * 100:.1f}%",
+            )
+
+            st.caption(
+                f"Distribution used: "
+                f"{probabilities['distribution']}. "
+                "These are model estimates, not guaranteed outcomes."
+            )
+
+        except Exception as error:
+            st.error(f"Probability calculation failed: {error}")
+
+    else:
+        st.warning(
+            "There is not enough historical data to calculate "
+            "a probability for this selection. Missing statistics "
+            "are not treated as zero."
+        )
+
+    warnings = analysis.get("warnings", [])
+
+    if warnings:
+        st.subheader("Data limitations")
+
+        for warning in warnings:
+            st.warning(warning)
+
+    with st.expander("Detailed historical evidence"):
+        evidence = analysis.get("evidence", {})
+
+        if evidence:
+            st.json(evidence)
+        else:
+            st.info(
+                "The statistical engine did not find enough "
+                "data to produce detailed evidence."
+            )
+
+
+# =========================================================
+# DATABASE COVERAGE
+# =========================================================
+
+st.divider()
+st.header("4. Database statistics coverage")
+
+st.caption(
+    "Coverage shows how many stored matches have usable values "
+    "for each metric and period. A low percentage means predictions "
+    "may be unavailable or based on a small sample."
+)
+
+if coverage:
+    coverage_rows = []
+
+    labels = {
+        "corners_full": "Corners · Full match",
+        "corners_first_half": "Corners · First half",
+        "yellow_cards_full": "Yellow cards · Full match",
+        "yellow_cards_first_half": "Yellow cards · First half",
+    }
+
+    for key, label in labels.items():
+        item = coverage.get(key, {})
+
+        coverage_rows.append({
+            "Metric": label,
+            "Available matches": item.get("available", 0),
+            "Missing matches": item.get("missing", 0),
+            "Total matches": item.get("total", 0),
+            "Coverage": (
+                f"{item.get('percentage', 0):.2f}%"
+            ),
+        })
+
+    st.dataframe(
+        coverage_rows,
+        use_container_width=True,
+        hide_index=True,
+    )
+
+else:
+    st.info("No coverage information is available yet.")
+
+
+# =========================================================
+# RECENT STORED MATCHES
+# =========================================================
+
+with st.expander("Recently stored historical matches"):
+    try:
+        stored_matches = get_historical_matches(limit=30)
+
+        if stored_matches:
             st.dataframe(
                 [
                     {
@@ -707,685 +928,17 @@ with fixtures_tab:
                 use_container_width=True,
                 hide_index=True,
             )
-
-
-# ==================================================
-# PREDICTIONS TAB — STATISTICAL ENGINE
-# ==================================================
-
-with predictions_tab:
-
-    st.subheader("Statistical match analysis")
-
-    st.caption(
-        "No machine-learning training is required. "
-        "Predictions are calculated from historical match statistics "
-        "already stored in your database."
-    )
-
-    selected_fixture = st.session_state.selected_api_fixture
-
-    if selected_fixture is None:
-
-        st.warning(
-            "First retrieve fixtures and select a match "
-            "in the Fixtures tab."
-        )
-
-    else:
-
-        home_team = selected_fixture["home_team"]
-        away_team = selected_fixture["away_team"]
-        fixture_id = selected_fixture["fixture_id"]
-
-        st.write(f"**{home_team} vs {away_team}**")
-
-        kickoff_date = safe_date_from_kickoff(
-            selected_fixture.get("kickoff")
-        )
-
-        if kickoff_date is None:
-
-            st.error(
-                "The fixture date could not be read. "
-                "The statistical engine needs a valid kickoff date "
-                "to prevent using matches played after the fixture."
-            )
-
         else:
+            st.info("No historical matches are stored yet.")
 
-            st.caption(
-                f"Analysis date: {kickoff_date}. "
-                "Only stored completed matches dated before this "
-                "fixture are considered."
-            )
+    except Exception as error:
+        st.error(f"Could not load historical matches: {error}")
 
-            if match_mode == "Live":
-
-                st.warning(
-                    "Live mode currently displays historical "
-                    "pre-match estimates. Current score, match minute "
-                    "and live statistics are not yet incorporated."
-                )
-
-            if st.button(
-                "Analyze Match",
-                type="primary",
-                use_container_width=True,
-            ):
-
-                st.session_state.prediction_error = None
-                st.session_state.prediction_result = None
-                st.session_state.prediction_fixture_id = None
-
-                try:
-
-                    with st.spinner(
-                        "Analyzing historical team performance..."
-                    ):
-
-                        result = analyze_fixture(
-                            home_team=home_team,
-                            away_team=away_team,
-                            kickoff_date=kickoff_date,
-                        )
-
-                        st.session_state.prediction_result = result
-                        st.session_state.prediction_fixture_id = fixture_id
-
-                except Exception as error:
-
-                    st.session_state.prediction_error = str(error)
-
-            if st.session_state.prediction_error:
-
-                st.error(
-                    "Analysis failed: "
-                    + st.session_state.prediction_error
-                )
-
-            result = st.session_state.prediction_result
-
-            if (
-                result is not None
-                and st.session_state.prediction_fixture_id == fixture_id
-            ):
-
-                st.divider()
-
-                st.subheader("Analysis overview")
-
-                col1, col2, col3 = st.columns(3)
-
-                col1.metric(
-                    "Historical matches in database",
-                    result.get("historical_matches_in_database", 0),
-                )
-
-                col2.metric(
-                    "Data reliability",
-                    result.get("reliability", "Unknown"),
-                )
-
-                col3.metric(
-                    "Analysis date",
-                    result.get("kickoff_date", kickoff_date),
-                )
-
-                st.caption(
-                    "Reliability is based on the available recent "
-                    "corners samples. It is not a measure of proven "
-                    "prediction accuracy."
-                )
-
-                # ------------------------------------------
-                # EXPECTED COUNTS
-                # ------------------------------------------
-
-                st.divider()
-                st.subheader("Expected match statistics")
-
-                predictions = result.get("predictions", {})
-
-                expected_rows = []
-
-                market_order = [
-                    "corners_full_total",
-                    "corners_full_home",
-                    "corners_full_away",
-                    "corners_first_half_total",
-                    "corners_first_half_home",
-                    "corners_first_half_away",
-                    "yellow_cards_full_total",
-                    "yellow_cards_full_home",
-                    "yellow_cards_full_away",
-                    "yellow_cards_first_half_total",
-                    "yellow_cards_first_half_home",
-                    "yellow_cards_first_half_away",
-                ]
-
-                for target in market_order:
-
-                    prediction = predictions.get(target, {})
-
-                    expected_rows.append({
-                        "Market": market_label(target),
-                        "Expected count": format_expected(
-                            prediction.get("expected")
-                        ),
-                        "Status": prediction.get(
-                            "status",
-                            "Unavailable",
-                        ),
-                        "Home sample": prediction.get(
-                            "sample_home",
-                            0,
-                        ),
-                        "Away sample": prediction.get(
-                            "sample_away",
-                            0,
-                        ),
-                    })
-
-                st.dataframe(
-                    expected_rows,
-                    use_container_width=True,
-                    hide_index=True,
-                )
-
-                # ------------------------------------------
-                # OVER / UNDER PROBABILITIES
-                # ------------------------------------------
-
-                st.divider()
-
-                st.subheader("Over / Under probabilities")
-
-                st.write(
-                    "Choose a line for each market. Probabilities "
-                    "are calculated from the statistical distribution "
-                    "estimated by the engine."
-                )
-
-                st.caption(
-                    "For example, at 9.5 corners, Over means 10 or "
-                    "more corners and Under means 9 or fewer. "
-                    "These are estimates, not guaranteed outcomes."
-                )
-
-                probability_rows = []
-
-                for target in market_order:
-
-                    prediction = predictions.get(target, {})
-
-                    expected = prediction.get("expected")
-                    alpha = prediction.get("alpha", 0.0)
-
-                    if (
-                        prediction.get("status") != "calculated"
-                        or expected is None
-                    ):
-
-                        probability_rows.append({
-                            "Market": market_label(target),
-                            "Expected": "Unavailable",
-                            "Line": "—",
-                            "Over": "Unavailable",
-                            "Under": "Unavailable",
-                            "Distribution": "—",
-                        })
-
-                        continue
-
-                    default_line = max(
-                        0.5,
-                        float(int(float(expected))) + 0.5,
-                    )
-
-                    line = st.number_input(
-                        f"{market_label(target)} — line",
-                        min_value=0.5,
-                        max_value=40.5,
-                        value=float(default_line),
-                        step=0.5,
-                        key=f"stat_line_{fixture_id}_{target}",
-                    )
-
-                    calculated = market_probabilities(
-                        expected=float(expected),
-                        alpha=float(alpha),
-                        line=float(line),
-                    )
-
-                    probability_rows.append({
-                        "Market": market_label(target),
-                        "Expected": round(float(expected), 2),
-                        "Line": line,
-                        "Over": f"{calculated['over']:.1%}",
-                        "Under": f"{calculated['under']:.1%}",
-                        "Distribution": calculated["distribution"],
-                    })
-
-                st.dataframe(
-                    probability_rows,
-                    use_container_width=True,
-                    hide_index=True,
-                )
-
-                st.caption(
-                    "The probability distribution is currently "
-                    "estimated from historical totals. It still "
-                    "requires out-of-sample calibration testing."
-                )
-
-                # ------------------------------------------
-                # WARNINGS
-                # ------------------------------------------
-
-                warnings = result.get("warnings", [])
-
-                if warnings:
-
-                    st.divider()
-                    st.subheader("Data warnings")
-
-                    for warning in warnings:
-                        st.warning(warning)
-
-                # ------------------------------------------
-                # FACTOR / EVIDENCE BREAKDOWN
-                # ------------------------------------------
-
-                st.divider()
-                st.subheader("Historical evidence")
-
-                evidence = result.get("evidence", {})
-
-                if evidence:
-
-                    for evidence_key, details in evidence.items():
-
-                        readable_title = (
-                            evidence_key
-                            .replace("_", " ")
-                            .title()
-                        )
-
-                        with st.expander(readable_title):
-
-                            st.json(details)
-
-                else:
-
-                    st.info(
-                        "No detailed historical evidence could be "
-                        "calculated from the currently stored statistics."
-                    )
-
-                st.divider()
-
-                st.info(
-                    "Important: this version analyzes stored historical "
-                    "statistics. It does not yet automatically retrieve "
-                    "missing recent team matches or missing match statistics "
-                    "when you press Analyze Match."
-                )
-
-
-# ==================================================
-# DATA & STATISTICS TAB
-# ==================================================
-
-with data_tab:
-
-    st.subheader("Database status")
-
-    database_summary = get_database_summary()
-
-    col1, col2, col3 = st.columns(3)
-
-    col1.metric(
-        "Historical matches",
-        database_summary["historical_matches"],
-    )
-
-    col2.metric(
-        "Statistics records",
-        database_summary["statistics_records"],
-    )
-
-    col3.metric(
-        "Live snapshots",
-        database_summary["live_snapshots"],
-    )
-
-    st.divider()
-
-    # ------------------------------------------
-    # API STATUS
-    # ------------------------------------------
-
-    st.subheader("API connection")
-
-    if api_key_configured:
-        st.success("GOAL API key is configured.")
-    else:
-        st.warning("GOAL API key has not been configured.")
-
-    st.caption(
-        "A configured key does not guarantee that every endpoint, "
-        "competition or statistics type is available."
-    )
-
-    st.divider()
-
-    # ------------------------------------------
-    # HISTORICAL SYNC
-    # ------------------------------------------
-
-    st.subheader("Today's Teams — Historical Statistics Sync")
-
-    st.write(
-        "Collect missing statistics from the previous completed "
-        "matches of teams playing in the currently loaded fixtures."
-    )
-
-    st.info(
-        "First fetch fixtures in the Fixtures tab. "
-        "This sync uses matches already stored in your database "
-        "to identify previous matches. It does not import a broad "
-        "historical date range."
-    )
-
-    st.warning(
-        "Current API safety limits: maximum 200 requests and "
-        "60 inspected matches per run. Cached responses may be reused."
-    )
-
-    if st.button(
-        "Sync Today's Teams' Previous 8 Matches",
-        type="primary",
-        use_container_width=True,
-        disabled=not api_key_configured,
-    ):
-
-        st.session_state.sync_error = None
-        st.session_state.sync_report = None
-
-        try:
-
-            with st.spinner(
-                "Checking teams and collecting missing statistics..."
-            ):
-
-                api_client = client_from_streamlit_secrets()
-
-                report = sync_todays_fixture_history(
-                    api_client=api_client,
-                    fixtures=st.session_state.api_fixtures,
-                    matches_per_team=8,
-                    max_inspect_fixtures=60,
-                )
-
-                st.session_state.sync_report = report
-
-        except Exception as error:
-
-            st.session_state.sync_error = str(error)
-
-    if st.session_state.sync_error:
-
-        st.error(
-            "Historical synchronization failed: "
-            + st.session_state.sync_error
-        )
-
-    if st.session_state.sync_report is not None:
-
-        report = st.session_state.sync_report
-
-        if report.get("success"):
-            st.success("Historical synchronization finished.")
-        else:
-            st.warning(
-                "Sync finished with errors, missing data, "
-                "or an exhausted request budget."
-            )
-
-        st.code(
-            format_sync_report(report),
-            language="text",
-        )
-
-    st.divider()
-
-    # ------------------------------------------
-    # STATISTICS COVERAGE
-    # ------------------------------------------
-
-    st.subheader("Historical statistics coverage")
-
-    dataset_summary = get_dataset_summary()
-
-    st.write(
-        f"Matches in historical dataset: "
-        f"**{dataset_summary['matches']}**"
-    )
-
-    coverage_rows = []
-
-    for target, values in dataset_summary["targets"].items():
-
-        coverage_rows.append({
-            "Market": market_label(target),
-            "Available records": values["available"],
-            "Missing records": values["missing"],
-        })
-
-    st.dataframe(
-        coverage_rows,
-        use_container_width=True,
-        hide_index=True,
-    )
-
-    st.caption(
-        "A match stored in the database is not necessarily a match "
-        "with usable corners or yellow-card statistics. Check the "
-        "available-record counts before relying on a prediction."
-    )
-
-    st.divider()
-
-    # ------------------------------------------
-    # DATA LIMITATIONS
-    # ------------------------------------------
-
-    st.subheader("Current analysis limitations")
-
-    st.markdown(
-        """
-        - Predictions use only historical statistics already saved
-          in the local database.
-        - Missing statistics are not treated as zero.
-        - Matches dated on or after the selected fixture date are excluded.
-        - Recent form and home/away splits are calculated from available
-          historical observations.
-        - Head-to-head results are shown as evidence, not added as an
-          independent adjustment to expected values.
-        - Referee, injuries, lineups, weather, possession and tactical
-          information are not included unless reliable data collection
-          is added for them.
-        - Probability estimates have not yet been proven calibrated.
-        """
-    )
-
-
-# ==================================================
-# FOOTER
-# ==================================================
 
 st.divider()
 
 st.caption(
-    "Corners & Cards Edge · Statistical analysis build"
+    "Corners & Cards Edge · Statistical analysis only. "
+    "Predictions depend on the availability and quality of "
+    "historical GOAL API data."
 )
-
-
-# ==================================================
-# API RESPONSE DIAGNOSTIC
-# ==================================================
-
-st.divider()
-
-st.header("API Response Diagnostic")
-
-st.write(
-    "Inspect the actual GOAL API statistics and event responses "
-    "for one historical match. This diagnostic does not change "
-    "or save any statistics."
-)
-
-diagnostic_matches = [
-    match for match in stored_matches
-    if match.get("fixture_id")
-]
-
-if diagnostic_matches and api_key_configured:
-
-    selected_diagnostic_id = st.selectbox(
-        "Choose a historical match",
-        options=[
-            str(match["fixture_id"])
-            for match in diagnostic_matches
-        ],
-        format_func=lambda fixture_id: next(
-            (
-                f"{match.get('home_team')} vs "
-                f"{match.get('away_team')} | "
-                f"{match.get('match_date')} | "
-                f"ID: {fixture_id}"
-                for match in diagnostic_matches
-                if str(match["fixture_id"]) == fixture_id
-            ),
-            fixture_id,
-        ),
-        key="diagnostic_fixture_id",
-    )
-
-    if st.button(
-        "Inspect Raw API Statistics and Events",
-        type="primary",
-        use_container_width=True,
-    ):
-
-        diagnostic_results = {}
-
-        try:
-
-            client = client_from_streamlit_secrets()
-
-            with st.spinner("Retrieving raw API responses..."):
-
-                # Full-match statistics
-                try:
-                    diagnostic_results["full_match_statistics"] = (
-                        client.get_fixture_statistics(
-                            selected_diagnostic_id,
-                            half="full",
-                        )
-                    )
-                except Exception as error:
-                    diagnostic_results["full_match_statistics_error"] = (
-                        str(error)
-                    )
-
-                # First-half statistics
-                try:
-                    diagnostic_results["first_half_statistics"] = (
-                        client.get_fixture_statistics(
-                            selected_diagnostic_id,
-                            half="1half",
-                        )
-                    )
-                except Exception as error:
-                    diagnostic_results["first_half_statistics_error"] = (
-                        str(error)
-                    )
-
-                # Match events
-                try:
-                    diagnostic_results["events_and_cards"] = (
-                        client.get_fixture_events(
-                            selected_diagnostic_id,
-                        )
-                    )
-                except Exception as error:
-                    diagnostic_results["events_and_cards_error"] = (
-                        str(error)
-                    )
-
-            st.session_state.diagnostic_results = diagnostic_results
-            st.session_state.diagnostic_error = None
-
-        except Exception as error:
-
-            st.session_state.diagnostic_error = str(error)
-            st.session_state.diagnostic_results = None
-
-    if st.session_state.diagnostic_error:
-
-        st.error(
-            "Diagnostic connection failed: "
-            + st.session_state.diagnostic_error
-        )
-
-    if st.session_state.diagnostic_results is not None:
-
-        results = st.session_state.diagnostic_results
-
-        st.success(
-            "Diagnostic requests finished. "
-            "Check each response below."
-        )
-
-        st.caption(
-            f"Fixture ID inspected: {selected_diagnostic_id}"
-        )
-
-        with st.expander(
-            "1. Full-match statistics response",
-            expanded=True,
-        ):
-
-            if "full_match_statistics_error" in results:
-                st.error(results["full_match_statistics_error"])
-            else:
-                st.json(results.get("full_match_statistics"))
-
-        with st.expander(
-            "2. First-half statistics response",
-            expanded=True,
-        ):
-
-            if "first_half_statistics_error" in results:
-                st.error(results["first_half_statistics_error"])
-            else:
-                st.json(results.get("first_half_statistics"))
-
-        with st.expander(
-            "3. Events and cards response",
-            expanded=True,
-        ):
-
-            if "events_and_cards_error" in results:
-                st.error(results["events_and_cards_error"])
-            else:
-                st.json(results.get("events_and_cards"))
-
-else:
-
-    st.warning(
-        "No stored matches with fixture IDs are available, "
-        "or the API key is not configured."
-    )
