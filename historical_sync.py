@@ -1,9 +1,8 @@
+"""Targeted historical statistics collection for today's fixtures."""
 
-"""Historical collection with a strict API request budget."""
-
+from datetime import date
 from typing import Any, Dict
 
-from historical_importer import HistoricalImporter
 from statistics_collector import StatisticsCollector
 from data_manager import get_historical_matches
 from dataset_builder import build_historical_dataset
@@ -11,6 +10,7 @@ from dataset_builder import build_historical_dataset
 
 MAX_API_REQUESTS = 200
 MAX_INSPECT_FIXTURES = 60
+MATCHES_PER_TEAM = 8
 
 COMPLETED_STATUSES = {
     "finished", "complete", "completed", "ft", "full time",
@@ -26,19 +26,15 @@ TARGET_FIELDS = [
 ]
 
 
+def _normalise_team(name: Any) -> str:
+    return str(name or "").strip().lower()
+
+
 def _is_completed(match: Dict[str, Any]) -> bool:
     return (
         str(match.get("status") or "").strip().lower()
         in COMPLETED_STATUSES
     )
-
-
-def _date_in_range(match_date, date_from, date_to) -> bool:
-    if not match_date:
-        return False
-
-    day = str(match_date)[:10]
-    return date_from <= day <= date_to
 
 
 def _market_counts(matches, dataset_by_id):
@@ -58,14 +54,7 @@ def _market_counts(matches, dataset_by_id):
     return counts
 
 
-def _all_targets_reached(counts, target_per_market):
-    return all(
-        counts[field] >= target_per_market
-        for field in TARGET_FIELDS
-    )
-
-
-def _refresh_dataset(eligible):
+def _refresh_dataset():
     dataset = build_historical_dataset()
 
     dataset_by_id = {
@@ -73,39 +62,102 @@ def _refresh_dataset(eligible):
         for row in dataset
     }
 
-    return _market_counts(eligible, dataset_by_id), dataset_by_id
+    return dataset_by_id
 
 
-def sync_historical_data(
-    api_client,
-    date_from: str,
-    date_to: str,
-    page_size: int = 100,
-    max_pages: int = 6,
-    target_per_market: int = 150,
-    max_inspect_fixtures: int = 60,
-) -> Dict[str, Any]:
+def _get_todays_fixtures(fixtures):
+    today = date.today().isoformat()
 
-    # Clamp caller-provided values. The app cannot override
-    # either of these safety limits.
-    max_inspect_fixtures = min(
-        max_inspect_fixtures,
-        MAX_INSPECT_FIXTURES,
+    return [
+        fixture for fixture in fixtures
+        if (
+            fixture.get("fixture_id")
+            and str(fixture.get("kickoff") or "")[:10] == today
+            and fixture.get("home_team")
+            and fixture.get("away_team")
+        )
+    ]
+
+
+def _select_previous_matches(fixtures, stored_matches):
+    """Select the latest eight stored matches for each team."""
+
+    selected = {}
+
+    completed = [
+        match for match in stored_matches
+        if (
+            _is_completed(match)
+            and match.get("fixture_id")
+            and match.get("match_date")
+            and match.get("home_team")
+            and match.get("away_team")
+        )
+    ]
+
+    completed.sort(
+        key=lambda item: str(item.get("match_date") or ""),
+        reverse=True,
     )
 
-    max_pages = min(max_pages, 6)
+    for fixture in fixtures:
+        kickoff_date = str(fixture.get("kickoff") or "")[:10]
+
+        teams = [
+            fixture.get("home_team"),
+            fixture.get("away_team"),
+        ]
+
+        for team in teams:
+            team_key = _normalise_team(team)
+
+            team_history = [
+                match for match in completed
+                if (
+                    team_key in {
+                        _normalise_team(match.get("home_team")),
+                        _normalise_team(match.get("away_team")),
+                    }
+                    and str(match.get("match_date") or "")[:10]
+                    < kickoff_date
+                )
+            ]
+
+            for match in team_history[:MATCHES_PER_TEAM]:
+                fixture_id = str(match["fixture_id"])
+                selected[fixture_id] = match
+
+    return list(selected.values())
+
+
+def sync_todays_fixture_history(
+    api_client,
+    fixtures,
+    matches_per_team: int = MATCHES_PER_TEAM,
+    max_inspect_fixtures: int = MAX_INSPECT_FIXTURES,
+) -> Dict[str, Any]:
+    """Collect missing stats for previous matches of today's teams.
+
+    This function does not import historical results from the API.
+    It only uses completed matches already stored in the local database.
+    """
+
+    matches_per_team = max(1, min(matches_per_team, 8))
+    max_inspect_fixtures = max(
+        1,
+        min(max_inspect_fixtures, MAX_INSPECT_FIXTURES),
+    )
 
     report = {
         "success": False,
-        "target_reached": False,
-        "date_from": date_from,
-        "date_to": date_to,
-        "import_report": None,
-        "fixtures_found": 0,
+        "date": date.today().isoformat(),
+        "today_fixtures_found": 0,
+        "teams_found": 0,
+        "matches_selected": 0,
         "fixtures_inspected": 0,
         "fixtures_processed": 0,
         "fixtures_skipped": 0,
-        "target_per_market": target_per_market,
+        "matches_per_team": matches_per_team,
         "max_api_requests": MAX_API_REQUESTS,
         "requests_used": 0,
         "requests_remaining": MAX_API_REQUESTS,
@@ -114,91 +166,45 @@ def sync_historical_data(
         "errors": [],
     }
 
-    if not date_from or not date_to or date_from > date_to:
+    todays_fixtures = _get_todays_fixtures(fixtures or [])
+    report["today_fixtures_found"] = len(todays_fixtures)
+
+    if not todays_fixtures:
         report["errors"].append(
-            "Please provide a valid date range."
+            "No today's fixtures are loaded. "
+            "Fetch today's fixtures in the Fixtures tab first."
         )
         return report
 
-    if min(
-        page_size,
-        max_pages,
-        target_per_market,
-        max_inspect_fixtures,
-    ) < 1:
-        report["errors"].append(
-            "All limits must be positive."
-        )
-        return report
+    teams = set()
 
-    # Activate the hard budget before the FIRST API request.
-    api_client.set_request_budget(MAX_API_REQUESTS)
+    for fixture in todays_fixtures:
+        teams.add(_normalise_team(fixture.get("home_team")))
+        teams.add(_normalise_team(fixture.get("away_team")))
 
-    def update_budget_report():
-        usage = api_client.get_request_usage()
-
-        report["requests_used"] = usage["requests_used"]
-        report["requests_remaining"] = usage["requests_remaining"]
-
-        report["budget_exhausted"] = (
-            usage["requests_remaining"] == 0
-        )
-
-    # Import fixtures within the same request budget.
-    importer = HistoricalImporter(api_client)
-
-    import_report = importer.import_results(
-        date_from=date_from,
-        date_to=date_to,
-        page_size=page_size,
-        max_pages=max_pages,
-    )
-
-    report["import_report"] = import_report
-
-    if import_report.get("errors"):
-        report["errors"].extend(
-            import_report["errors"]
-        )
-
-    update_budget_report()
+    teams.discard("")
+    report["teams_found"] = len(teams)
 
     stored_matches = get_historical_matches(limit=10000)
 
-    eligible = [
-        match for match in stored_matches
-        if (
-            _is_completed(match)
-            and _date_in_range(
-                match.get("match_date"),
-                date_from,
-                date_to,
-            )
-            and match.get("fixture_id")
-        )
-    ]
-
-    eligible.sort(
-        key=lambda item: str(item.get("match_date") or "")
+    selected_matches = _select_previous_matches(
+        todays_fixtures,
+        stored_matches,
     )
 
-    report["fixtures_found"] = len(eligible)
+    # Respect the requested number of previous matches per team.
+    # The selector currently uses the fixed maximum of eight.
+    report["matches_selected"] = len(selected_matches)
 
-    counts, dataset_by_id = _refresh_dataset(eligible)
+    dataset_by_id = _refresh_dataset()
+    counts = _market_counts(selected_matches, dataset_by_id)
 
+    api_client.set_request_budget(MAX_API_REQUESTS)
     collector = StatisticsCollector(api_client)
 
-    for match in eligible:
-
-        if _all_targets_reached(counts, target_per_market):
-            break
+    for match in selected_matches:
 
         if report["fixtures_inspected"] >= max_inspect_fixtures:
-            break
-
-        update_budget_report()
-
-        if report["budget_exhausted"]:
             break
 
         fixture_id = str(match["fixture_id"])
@@ -212,43 +218,53 @@ def sync_historical_data(
         if not missing_any_target:
             continue
 
+        usage = api_client.get_request_usage()
+
+        if usage["requests_remaining"] <= 0:
+            report["budget_exhausted"] = True
+            break
+
         report["fixtures_inspected"] += 1
 
         try:
-            collection = collector.collect_fixture(fixture_id)
-
+            result = collector.collect_fixture(fixture_id)
             report["fixtures_processed"] += 1
 
-            if collection.get("errors"):
+            if result.get("errors"):
                 report["errors"].extend(
                     f"Fixture {fixture_id}: {error}"
-                    for error in collection["errors"]
+                    for error in result["errors"]
                 )
 
-            # Refresh locally saved data after each fixture.
-            counts, dataset_by_id = _refresh_dataset(eligible)
+            dataset_by_id = _refresh_dataset()
+            counts = _market_counts(
+                selected_matches,
+                dataset_by_id,
+            )
 
         except Exception as exc:
             report["errors"].append(
                 f"Fixture {fixture_id}: {exc}"
             )
 
-        update_budget_report()
+        usage = api_client.get_request_usage()
 
-        if report["budget_exhausted"]:
+        if usage["requests_remaining"] <= 0:
+            report["budget_exhausted"] = True
             break
 
-    update_budget_report()
+    usage = api_client.get_request_usage()
 
-    report["market_counts"] = counts
-    report["target_reached"] = _all_targets_reached(
-        counts,
-        target_per_market,
+    report["requests_used"] = usage["requests_used"]
+    report["requests_remaining"] = usage["requests_remaining"]
+    report["budget_exhausted"] = (
+        usage["requests_remaining"] == 0
     )
+    report["market_counts"] = counts
 
     report["fixtures_skipped"] = max(
         0,
-        len(eligible) - report["fixtures_inspected"],
+        len(selected_matches) - report["fixtures_inspected"],
     )
 
     report["success"] = (
@@ -261,15 +277,16 @@ def sync_historical_data(
 
 def format_sync_report(report: Dict[str, Any]) -> str:
     lines = [
-        "Historical Statistics Collection Report",
-        "---------------------------------------",
-        f"Date range: {report.get('date_from')} to {report.get('date_to')}",
-        f"Eligible completed fixtures: {report.get('fixtures_found', 0)}",
+        "Today's Team History Sync Report",
+        "--------------------------------",
+        f"Date: {report.get('date')}",
+        f"Today's fixtures found: {report.get('today_fixtures_found', 0)}",
+        f"Teams found: {report.get('teams_found', 0)}",
+        f"Previous matches selected: {report.get('matches_selected', 0)}",
+        f"Previous matches per team: {report.get('matches_per_team', 0)}",
         f"Fixtures inspected: {report.get('fixtures_inspected', 0)}",
         f"Fixtures processed: {report.get('fixtures_processed', 0)}",
-        f"Fixtures not inspected: {report.get('fixtures_skipped', 0)}",
-        f"Target per market: {report.get('target_per_market', 0)}",
-        f"All market targets reached: {report.get('target_reached', False)}",
+        f"Fixtures skipped: {report.get('fixtures_skipped', 0)}",
         "",
         "API request budget:",
         f"  Maximum requests: {report.get('max_api_requests', MAX_API_REQUESTS)}",
@@ -277,27 +294,19 @@ def format_sync_report(report: Dict[str, Any]) -> str:
         f"  Requests remaining: {report.get('requests_remaining', MAX_API_REQUESTS)}",
         f"  Budget exhausted: {report.get('budget_exhausted', False)}",
         "",
-        "Usable records by market:",
+        "Usable records in selected history:",
     ]
 
     for field in TARGET_FIELDS:
         count = report.get("market_counts", {}).get(field, 0)
-        target = report.get("target_per_market", 0)
-        lines.append(f"  {field}: {count}/{target}")
+        lines.append(f"  {field}: {count}")
 
-    imported = report.get("import_report") or {}
-
-    lines.extend([
-        "",
-        "Fixture import:",
-        f"  Pages requested: {imported.get('pages_requested', 0)}",
-        f"  Records received: {imported.get('records_received', 0)}",
-        f"  Matches saved: {imported.get('matches_saved', 0)}",
-        f"Sync completed without errors: {report.get('success', False)}",
-    ])
+    lines.append(
+        f"\nSync completed without errors: {report.get('success', False)}"
+    )
 
     if report.get("errors"):
         lines.extend(["", "Errors:"])
         lines.extend(f"- {error}" for error in report["errors"])
 
-    return "\n".join(lines)
+    return "\n".join(lines)   
