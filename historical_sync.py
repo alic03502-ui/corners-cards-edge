@@ -1,9 +1,13 @@
 
-"""Import historical results directly from GOAL API."""
+"""Import GOAL API results and prioritize missing historical statistics."""
 
 from datetime import date, timedelta
 
-from data_manager import save_match, get_database_summary
+from data_manager import (
+    save_match,
+    get_database_summary,
+    get_match_statistics,
+)
 from dataset_builder import get_dataset_summary
 from statistics_collector import StatisticsCollector
 
@@ -11,7 +15,7 @@ from statistics_collector import StatisticsCollector
 MAX_API_REQUESTS = 200
 PAGE_SIZE = 500
 MAX_PAGES = 10
-MAX_STATS_FIXTURES = 50
+MAX_STATS_FIXTURES = 55
 
 COMPLETED_STATUSES = {
     "finished", "complete", "completed", "ft",
@@ -51,13 +55,14 @@ def extract_results(payload):
             return value
 
         if isinstance(value, dict):
-            for nested in ("results", "matches", "items", "fixtures"):
+            for nested in (
+                "results", "matches", "items", "fixtures"
+            ):
                 if isinstance(value.get(nested), list):
                     return value[nested]
 
     raise ValueError(
-        "Could not find results in GOAL API response. "
-        "Check the /results response structure."
+        "Could not find results in GOAL API response."
     )
 
 
@@ -101,7 +106,6 @@ def normalize_result(item):
     match_date = str(match_date)[:10]
     status = str(status or "").strip().lower()
 
-    # Some API responses provide scores but no match status.
     if not status:
         score = item.get("score")
 
@@ -113,8 +117,12 @@ def normalize_result(item):
 
         if not has_score:
             has_score = (
-                get_value(item, "homeScore", "homeTeamScore") is not None
-                and get_value(item, "awayScore", "awayTeamScore") is not None
+                get_value(
+                    item, "homeScore", "homeTeamScore"
+                ) is not None
+                and get_value(
+                    item, "awayScore", "awayTeamScore"
+                ) is not None
             )
 
         if has_score:
@@ -132,6 +140,33 @@ def normalize_result(item):
     }
 
 
+def missing_yellow_card_periods(fixture_id):
+    """Return how many periods still lack complete card data."""
+
+    stored = get_match_statistics(str(fixture_id))
+
+    complete_periods = set()
+
+    for row in stored:
+        metric = str(
+            row.get("metric_name") or ""
+        ).strip().lower().replace(" ", "_")
+
+        period = str(
+            row.get("period") or ""
+        ).strip().lower()
+
+        if (
+            metric == "yellow_cards"
+            and period in {"full", "first_half"}
+            and row.get("home_value") is not None
+            and row.get("away_value") is not None
+        ):
+            complete_periods.add(period)
+
+    return 2 - len(complete_periods)
+
+
 def sync_todays_fixture_history(
     api_client,
     fixtures=None,
@@ -140,7 +175,7 @@ def sync_todays_fixture_history(
     date_from=None,
     date_to=None,
 ):
-    """Import GOAL results and collect statistics for training."""
+    """Import results and collect missing historical statistics."""
 
     end_date = date_to or date.today().isoformat()
 
@@ -161,9 +196,11 @@ def sync_todays_fixture_history(
         "results_received": 0,
         "matches_imported": 0,
         "matches_skipped": 0,
+        "statistics_candidates": 0,
         "statistics_fixtures_inspected": 0,
         "statistics_fixtures_processed": 0,
         "statistics_fixtures_skipped": 0,
+        "yellow_cards_saved_this_run": 0,
         "requests_used": 0,
         "requests_remaining": MAX_API_REQUESTS,
         "market_counts": {},
@@ -174,11 +211,10 @@ def sync_todays_fixture_history(
 
     imported = {}
 
-    # STEP 1: IMPORT RESULTS DIRECTLY FROM GOAL API
+    # STEP 1: IMPORT COMPLETED MATCHES FROM GOAL API
 
     try:
         for page in range(MAX_PAGES):
-
             offset = page * PAGE_SIZE
 
             payload = api_client.get_results(
@@ -194,7 +230,6 @@ def sync_todays_fixture_history(
             report["results_received"] += len(results)
 
             for item in results:
-
                 match = normalize_result(item)
 
                 if match is None:
@@ -206,7 +241,6 @@ def sync_todays_fixture_history(
                     continue
 
                 save_match(**match)
-
                 imported[match["fixture_id"]] = match
 
             if len(results) < PAGE_SIZE:
@@ -219,18 +253,44 @@ def sync_todays_fixture_history(
 
     report["matches_imported"] = len(imported)
 
-    # STEP 2: COLLECT STATISTICS FOR IMPORTED MATCHES
+    # STEP 2: PRIORITIZE MATCHES MISSING YELLOW-CARD DATA
 
-    ordered_matches = sorted(
-        imported.values(),
-        key=lambda match: match["match_date"],
-        reverse=True,
-    )[:max_stats]
+    candidates = []
+
+    for match in imported.values():
+        try:
+            missing_periods = missing_yellow_card_periods(
+                match["fixture_id"]
+            )
+
+            if missing_periods > 0:
+                candidates.append((
+                    missing_periods,
+                    match["match_date"],
+                    match,
+                ))
+
+        except Exception as error:
+            report["errors"].append(
+                f"Checking fixture {match['fixture_id']}: {error}"
+            )
+
+    # Most missing data first; oldest matches first within each group.
+    candidates.sort(
+        key=lambda item: (-item[0], item[1])
+    )
+
+    report["statistics_candidates"] = len(candidates)
+
+    selected_matches = [
+        item[2] for item in candidates[:max_stats]
+    ]
+
+    # STEP 3: COLLECT STATISTICS
 
     collector = StatisticsCollector(api_client)
 
-    for match in ordered_matches:
-
+    for match in selected_matches:
         usage = api_client.get_request_usage()
 
         if usage["requests_remaining"] <= 0:
@@ -245,6 +305,12 @@ def sync_todays_fixture_history(
 
             report["statistics_fixtures_processed"] += 1
 
+            for period_result in result.get(
+                "periods", {}
+            ).values():
+                if period_result.get("yellow_cards_saved"):
+                    report["yellow_cards_saved_this_run"] += 1
+
             for error in result.get("errors", []):
                 report["errors"].append(
                     f"Fixture {match['fixture_id']}: {error}"
@@ -257,11 +323,11 @@ def sync_todays_fixture_history(
 
     report["statistics_fixtures_skipped"] = max(
         0,
-        len(ordered_matches)
+        len(selected_matches)
         - report["statistics_fixtures_inspected"],
     )
 
-    # STEP 3: CHECK TRAINING DATA
+    # STEP 4: CHECK ACTUAL TRAINING DATA COVERAGE
 
     usage = api_client.get_request_usage()
 
@@ -293,7 +359,6 @@ def sync_todays_fixture_history(
 
 
 def format_sync_report(report):
-
     lines = [
         "GOAL API HISTORICAL IMPORT REPORT",
         "---------------------------------",
@@ -303,10 +368,12 @@ def format_sync_report(report):
         f"Completed matches imported: {report.get('matches_imported', 0)}",
         f"Matches skipped: {report.get('matches_skipped', 0)}",
         "",
-        "STATISTICS COLLECTION",
+        "YELLOW-CARD DATA COLLECTION",
+        f"Matches missing card data: {report.get('statistics_candidates', 0)}",
         f"Fixtures inspected: {report.get('statistics_fixtures_inspected', 0)}",
         f"Fixtures processed: {report.get('statistics_fixtures_processed', 0)}",
         f"Fixtures skipped: {report.get('statistics_fixtures_skipped', 0)}",
+        f"Yellow-card records saved this run: {report.get('yellow_cards_saved_this_run', 0)}",
         "",
         "API REQUESTS",
         f"Requests used: {report.get('requests_used', 0)}",
