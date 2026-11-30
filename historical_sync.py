@@ -300,8 +300,9 @@ def sync_todays_fixture_history(
 
         try:
             result = collector.collect_fixture(
-                match["fixture_id"]
-            )
+    match["fixture_id"],
+    force_refresh=True,
+)
 
             report["statistics_fixtures_processed"] += 1
 
