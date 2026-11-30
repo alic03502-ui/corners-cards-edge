@@ -1,3 +1,4 @@
+
 import streamlit as st
 from datetime import date
 import math
@@ -221,6 +222,77 @@ def extract_fixture_list(payload):
     )
 
 
+def fetch_all_date_fixtures(api_client, selected_date):
+    """
+    Fetch all available fixtures for a date using API pagination.
+
+    Requests up to 20 pages of 100 fixtures each.
+    """
+
+    endpoint = f"/fixtures/date/{selected_date.isoformat()}"
+
+    page_size = 100
+    max_pages = 20
+
+    all_fixtures = []
+    seen_ids = set()
+
+    for page_number in range(max_pages):
+
+        offset = page_number * page_size
+
+        payload = api_client.get(
+            endpoint,
+            params={
+                "limit": page_size,
+                "offset": offset,
+            },
+        )
+
+        page_fixtures = extract_fixture_list(payload)
+
+        if not page_fixtures:
+            break
+
+        for fixture in page_fixtures:
+
+            if not isinstance(fixture, dict):
+                continue
+
+            fixture_id = get_value(
+                fixture,
+                "id",
+                "fixtureId",
+                "matchId",
+            )
+
+            if fixture_id is not None:
+
+                fixture_id = str(fixture_id)
+
+                if fixture_id in seen_ids:
+                    continue
+
+                seen_ids.add(fixture_id)
+
+            all_fixtures.append(fixture)
+
+        pagination = payload.get("pagination", {})
+
+        if not isinstance(pagination, dict):
+            pagination = {}
+
+        has_more = pagination.get("hasMore")
+
+        if has_more is False:
+            break
+
+        if has_more is None and len(page_fixtures) < page_size:
+            break
+
+    return all_fixtures
+
+
 def market_label(target):
     if target.startswith("yellow_cards_"):
         metric = "Yellow cards"
@@ -378,18 +450,22 @@ with fixtures_tab:
                 api_client = client_from_streamlit_secrets()
 
                 if match_mode == "Live":
+
                     payload = api_client.get_live_fixtures()
+                    raw_fixtures = extract_fixture_list(payload)
                     source = "Live fixtures endpoint"
 
                 else:
-                    endpoint = (
-                        f"/fixtures/date/{selected_date.isoformat()}"
+
+                    raw_fixtures = fetch_all_date_fixtures(
+                        api_client,
+                        selected_date,
                     )
 
-                    payload = api_client.get(endpoint)
-                    source = f"Fixtures for {selected_date.isoformat()}"
-
-                raw_fixtures = extract_fixture_list(payload)
+                    source = (
+                        f"All available fixtures for "
+                        f"{selected_date.isoformat()}"
+                    )
 
                 normalized = [
                     normalize_fixture(item)
@@ -815,7 +891,7 @@ with data_tab:
 
     st.divider()
 
-        # HISTORICAL DATA SYNC
+    # HISTORICAL DATA SYNC
 
     st.subheader("Today's Teams — Historical Statistics Sync")
 
