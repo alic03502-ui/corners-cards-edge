@@ -8,6 +8,10 @@ from typing import Any, Optional
 from data_manager import get_connection, to_json
 
 
+VALID_PERIODS = {"full", "first_half"}
+VALID_SOURCES = {"statistics", "events", "cards"}
+
+
 def _ensure_table(connection):
     connection.execute("""
         CREATE TABLE IF NOT EXISTS raw_api_responses (
@@ -31,10 +35,10 @@ def save_raw_api_response(
     if not fixture_id:
         raise ValueError("fixture_id is required.")
 
-    if period not in {"full", "first_half"}:
+    if period not in VALID_PERIODS:
         raise ValueError(f"Invalid period: {period}")
 
-    if source not in {"statistics", "events"}:
+    if source not in VALID_SOURCES:
         raise ValueError(f"Invalid source: {source}")
 
     captured_at = datetime.now(timezone.utc).isoformat()
@@ -67,6 +71,12 @@ def get_raw_api_response(
     source: str,
 ) -> Optional[Any]:
     """Return a previously saved response, or None if not cached."""
+
+    if not fixture_id:
+        return None
+
+    if period not in VALID_PERIODS or source not in VALID_SOURCES:
+        return None
 
     with get_connection() as connection:
         _ensure_table(connection)
