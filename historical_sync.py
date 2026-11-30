@@ -1,3 +1,4 @@
+
 """Targeted historical statistics collection for today's fixtures."""
 
 from datetime import date
@@ -57,12 +58,10 @@ def _market_counts(matches, dataset_by_id):
 def _refresh_dataset():
     dataset = build_historical_dataset()
 
-    dataset_by_id = {
+    return {
         str(row["fixture_id"]): row
         for row in dataset
     }
-
-    return dataset_by_id
 
 
 def _get_todays_fixtures(fixtures):
@@ -79,8 +78,12 @@ def _get_todays_fixtures(fixtures):
     ]
 
 
-def _select_previous_matches(fixtures, stored_matches):
-    """Select the latest eight stored matches for each team."""
+def _select_previous_matches(
+    fixtures,
+    stored_matches,
+    matches_per_team=MATCHES_PER_TEAM,
+):
+    """Select the latest requested completed matches for each team."""
 
     selected = {}
 
@@ -123,7 +126,7 @@ def _select_previous_matches(fixtures, stored_matches):
                 )
             ]
 
-            for match in team_history[:MATCHES_PER_TEAM]:
+            for match in team_history[:matches_per_team]:
                 fixture_id = str(match["fixture_id"])
                 selected[fixture_id] = match
 
@@ -138,14 +141,15 @@ def sync_todays_fixture_history(
 ) -> Dict[str, Any]:
     """Collect missing stats for previous matches of today's teams.
 
-    This function does not import historical results from the API.
-    It only uses completed matches already stored in the local database.
+    Historical results are not imported from the API here.
+    Only completed matches already stored in the local database
+    are considered for statistics collection.
     """
 
-    matches_per_team = max(1, min(matches_per_team, 8))
+    matches_per_team = max(1, min(int(matches_per_team), 8))
     max_inspect_fixtures = max(
         1,
-        min(max_inspect_fixtures, MAX_INSPECT_FIXTURES),
+        min(int(max_inspect_fixtures), MAX_INSPECT_FIXTURES),
     )
 
     report = {
@@ -190,15 +194,15 @@ def sync_todays_fixture_history(
     selected_matches = _select_previous_matches(
         todays_fixtures,
         stored_matches,
+        matches_per_team=matches_per_team,
     )
 
-    # Respect the requested number of previous matches per team.
-    # The selector currently uses the fixed maximum of eight.
     report["matches_selected"] = len(selected_matches)
 
     dataset_by_id = _refresh_dataset()
     counts = _market_counts(selected_matches, dataset_by_id)
 
+    # This is a hard per-run limit enforced by api_client.
     api_client.set_request_budget(MAX_API_REQUESTS)
     collector = StatisticsCollector(api_client)
 
@@ -215,6 +219,7 @@ def sync_todays_fixture_history(
             for field in TARGET_FIELDS
         )
 
+        # Do not request data for matches that already have all targets.
         if not missing_any_target:
             continue
 
@@ -309,4 +314,4 @@ def format_sync_report(report: Dict[str, Any]) -> str:
         lines.extend(["", "Errors:"])
         lines.extend(f"- {error}" for error in report["errors"])
 
-    return "\n".join(lines)   
+    return "\n".join(lines)
