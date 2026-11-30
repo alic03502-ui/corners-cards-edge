@@ -1,15 +1,21 @@
 
 import streamlit as st
 from datetime import date
-import math
 
-from probability_engine import calculate_market_probabilities
 from api_client import client_from_streamlit_secrets
-from data_manager import get_database_summary, get_historical_matches
+from data_manager import (
+    get_database_summary,
+    get_historical_matches,
+)
 from dataset_builder import get_dataset_summary
-from model_trainer import train_models, get_model_summary
-from historical_sync import sync_todays_fixture_history, format_sync_report
-from prediction_engine import predict_fixture
+from historical_sync import (
+    sync_todays_fixture_history,
+    format_sync_report,
+)
+from statistical_engine import (
+    analyze_fixture,
+    market_probabilities,
+)
 
 
 # ==================================================
@@ -24,7 +30,10 @@ st.set_page_config(
 )
 
 st.title("⚽ Corners & Cards Edge")
-st.caption("Football analysis for corner and yellow-card markets")
+st.caption(
+    "Historical statistical analysis for football corners "
+    "and yellow-card markets"
+)
 
 
 # ==================================================
@@ -32,8 +41,6 @@ st.caption("Football analysis for corner and yellow-card markets")
 # ==================================================
 
 defaults = {
-    "training_result": None,
-    "training_error": None,
     "sync_report": None,
     "sync_error": None,
     "api_fixtures": [],
@@ -42,6 +49,7 @@ defaults = {
     "selected_api_fixture": None,
     "prediction_result": None,
     "prediction_error": None,
+    "prediction_fixture_id": None,
     "diagnostic_results": None,
     "diagnostic_error": None,
 }
@@ -69,13 +77,14 @@ except Exception:
 # ==================================================
 
 def get_value(data, *keys):
-    """Return the first available value from a dictionary."""
+    """Return the first available non-empty dictionary value."""
 
     if not isinstance(data, dict):
         return None
 
     for key in keys:
         value = data.get(key)
+
         if value is not None and value != "":
             return value
 
@@ -83,7 +92,7 @@ def get_value(data, *keys):
 
 
 def get_team_name(value):
-    """Handle either a team name string or a nested team object."""
+    """Handle either a team name or a nested team object."""
 
     if isinstance(value, dict):
         return (
@@ -100,7 +109,7 @@ def get_team_name(value):
 
 
 def normalize_fixture(fixture):
-    """Convert documented and alternative fixture fields into one format."""
+    """Convert API fixture fields into one consistent structure."""
 
     if not isinstance(fixture, dict):
         return None
@@ -195,13 +204,15 @@ def normalize_fixture(fixture):
 
 
 def extract_fixture_list(payload):
-    """Read the fixture list from the API response envelope."""
+    """Extract fixtures from the API response."""
 
     if isinstance(payload, list):
         return payload
 
     if not isinstance(payload, dict):
-        raise ValueError("API response is not a JSON object or list.")
+        raise ValueError(
+            "API response is not a JSON object or list."
+        )
 
     data = payload.get("data")
 
@@ -218,15 +229,15 @@ def extract_fixture_list(payload):
 
     raise ValueError(
         "Could not find a fixture list in the API response. "
-        "Inspect the raw response below."
+        "Inspect the raw response to verify its structure."
     )
 
 
 def fetch_all_date_fixtures(api_client, selected_date):
     """
-    Fetch all available fixtures for a date using API pagination.
+    Fetch all available fixtures for a date using pagination.
 
-    Requests up to 20 pages of 100 fixtures each.
+    Maximum: 20 pages of 100 fixtures.
     """
 
     endpoint = f"/fixtures/date/{selected_date.isoformat()}"
@@ -267,7 +278,6 @@ def fetch_all_date_fixtures(api_client, selected_date):
             )
 
             if fixture_id is not None:
-
                 fixture_id = str(fixture_id)
 
                 if fixture_id in seen_ids:
@@ -294,12 +304,16 @@ def fetch_all_date_fixtures(api_client, selected_date):
 
 
 def market_label(target):
+    """Convert a statistical engine target into a readable label."""
+
     if target.startswith("yellow_cards_"):
         metric = "Yellow cards"
         remaining = target[len("yellow_cards_"):]
-    else:
+    elif target.startswith("corners_"):
         metric = "Corners"
         remaining = target[len("corners_"):]
+    else:
+        return target
 
     period_part, side = remaining.rsplit("_", 1)
 
@@ -310,8 +324,8 @@ def market_label(target):
 
     side_name = {
         "total": "Total",
-        "home": "Home",
-        "away": "Away",
+        "home": "Home team",
+        "away": "Away team",
     }.get(side, side)
 
     return f"{period_name} {side_name} {metric}"
@@ -322,6 +336,33 @@ def fixture_label(fixture):
         f"{fixture['kickoff']} | "
         f"{fixture['home_team']} vs {fixture['away_team']}"
     )
+
+
+def safe_date_from_kickoff(kickoff):
+    """Extract a YYYY-MM-DD date from a fixture kickoff value."""
+
+    if not kickoff or kickoff == "Unknown":
+        return None
+
+    value = str(kickoff).strip()
+
+    if len(value) < 10:
+        return None
+
+    date_value = value[:10]
+
+    try:
+        date.fromisoformat(date_value)
+        return date_value
+    except ValueError:
+        return None
+
+
+def format_expected(value):
+    if value is None:
+        return "Unavailable"
+
+    return round(float(value), 2)
 
 
 # ==================================================
@@ -365,6 +406,7 @@ with st.sidebar:
     )
 
     st.divider()
+
     st.caption("GOAL API connection")
 
     if api_key_configured:
@@ -373,7 +415,8 @@ with st.sidebar:
         st.warning("API key missing")
 
     st.caption(
-        "Requests are made only when you press a fetch or sync button."
+        "API requests are made only when you press a fetch, "
+        "sync or diagnostic button."
     )
 
 
@@ -395,7 +438,7 @@ st.divider()
 # ==================================================
 
 fixtures_tab, predictions_tab, data_tab = st.tabs(
-    ["Fixtures", "Predictions", "Data & Models"]
+    ["Fixtures", "Predictions", "Data & Statistics"]
 )
 
 
@@ -408,12 +451,17 @@ with fixtures_tab:
     st.subheader("GOAL API Fixtures")
 
     st.write(
-        "Retrieve real live matches or fixtures scheduled for a selected date."
+        "Retrieve live matches or all available fixtures "
+        "for a selected date."
     )
 
     if match_mode == "Live":
 
-        st.info("Live mode retrieves matches currently in play.")
+        st.info(
+            "Live mode retrieves matches currently in play. "
+            "The statistical engine still uses historical "
+            "pre-match data; it does not yet adjust for live match state."
+        )
 
         fetch_label = "Fetch Live Fixtures"
         selected_date = None
@@ -428,13 +476,11 @@ with fixtures_tab:
 
         fetch_label = "Fetch Fixtures for Selected Date"
 
-    fetch_disabled = not api_key_configured
-
     if st.button(
         fetch_label,
         type="primary",
         use_container_width=True,
-        disabled=fetch_disabled,
+        disabled=not api_key_configured,
     ):
 
         st.session_state.api_fixtures = []
@@ -442,6 +488,7 @@ with fixtures_tab:
         st.session_state.selected_api_fixture = None
         st.session_state.prediction_result = None
         st.session_state.prediction_error = None
+        st.session_state.prediction_fixture_id = None
 
         try:
 
@@ -463,7 +510,7 @@ with fixtures_tab:
                     )
 
                     source = (
-                        f"All available fixtures for "
+                        "All available fixtures for "
                         f"{selected_date.isoformat()}"
                     )
 
@@ -569,7 +616,19 @@ with fixtures_tab:
                 if item["fixture_id"] == selected_id
             )
 
+            previous_id = None
+
+            if st.session_state.selected_api_fixture:
+                previous_id = (
+                    st.session_state.selected_api_fixture.get("fixture_id")
+                )
+
             st.session_state.selected_api_fixture = selected_fixture
+
+            if previous_id != selected_id:
+                st.session_state.prediction_result = None
+                st.session_state.prediction_error = None
+                st.session_state.prediction_fixture_id = None
 
             st.divider()
             st.subheader("Selected fixture")
@@ -590,9 +649,20 @@ with fixtures_tab:
 
             info1, info2, info3 = st.columns(3)
 
-            info1.metric("Competition", selected_fixture["league"])
-            info2.metric("Status", selected_fixture["status"])
-            info3.metric("Kickoff", selected_fixture["kickoff"])
+            info1.metric(
+                "Competition",
+                selected_fixture["league"],
+            )
+
+            info2.metric(
+                "Status",
+                selected_fixture["status"],
+            )
+
+            info3.metric(
+                "Kickoff",
+                selected_fixture["kickoff"],
+            )
 
             with st.expander("Raw fixture data"):
                 st.json(selected_fixture["raw"])
@@ -601,7 +671,7 @@ with fixtures_tab:
 
             st.warning(
                 "Fixtures were returned, but no fixture IDs were found. "
-                "Inspect the raw API response to verify its structure."
+                "Inspect the raw API response."
             )
 
         with st.expander("API response summary"):
@@ -619,7 +689,8 @@ with fixtures_tab:
         with st.expander("Previously imported historical matches"):
 
             st.caption(
-                f"{len(stored_matches)} stored matches available."
+                f"{len(stored_matches)} stored matches available "
+                "in this database view."
             )
 
             st.dataframe(
@@ -639,222 +710,336 @@ with fixtures_tab:
 
 
 # ==================================================
-# PREDICTIONS TAB
+# PREDICTIONS TAB — STATISTICAL ENGINE
 # ==================================================
 
 with predictions_tab:
 
-    st.subheader("Match predictions")
+    st.subheader("Statistical match analysis")
+
+    st.caption(
+        "No machine-learning training is required. "
+        "Predictions are calculated from historical match statistics "
+        "already stored in your database."
+    )
 
     selected_fixture = st.session_state.selected_api_fixture
 
     if selected_fixture is None:
 
         st.warning(
-            "First retrieve fixtures and select a match in the Fixtures tab."
-        )
-
-    elif st.session_state.training_result is None:
-
-        st.warning(
-            "You must train the models in Data & Models before generating predictions."
+            "First retrieve fixtures and select a match "
+            "in the Fixtures tab."
         )
 
     else:
 
-        st.write(
-            f"**{selected_fixture['home_team']} vs "
-            f"{selected_fixture['away_team']}**"
+        home_team = selected_fixture["home_team"]
+        away_team = selected_fixture["away_team"]
+        fixture_id = selected_fixture["fixture_id"]
+
+        st.write(f"**{home_team} vs {away_team}**")
+
+        kickoff_date = safe_date_from_kickoff(
+            selected_fixture.get("kickoff")
         )
 
-        if match_mode == "Live":
-
-            st.warning(
-                "These models use pre-match historical form. "
-                "They do not yet adjust predictions for the current live match state."
-            )
-
-        kickoff_date = selected_fixture["kickoff"][:10]
-
-        if st.button(
-            "Generate Predictions for Selected Match",
-            type="primary",
-            use_container_width=True,
-        ):
-
-            st.session_state.prediction_error = None
-            st.session_state.prediction_result = None
-
-            try:
-
-                with st.spinner("Generating market predictions..."):
-
-                    result = predict_fixture(
-                        training_result=st.session_state.training_result,
-                        home_team=selected_fixture["home_team"],
-                        away_team=selected_fixture["away_team"],
-                        kickoff_date=kickoff_date,
-                    )
-
-                    st.session_state.prediction_result = result
-
-            except Exception as error:
-
-                st.session_state.prediction_error = str(error)
-
-        if st.session_state.prediction_error:
+        if kickoff_date is None:
 
             st.error(
-                "Prediction failed: "
-                + st.session_state.prediction_error
+                "The fixture date could not be read. "
+                "The statistical engine needs a valid kickoff date "
+                "to prevent using matches played after the fixture."
             )
 
-        if st.session_state.prediction_result is not None:
+        else:
+
+            st.caption(
+                f"Analysis date: {kickoff_date}. "
+                "Only stored completed matches dated before this "
+                "fixture are considered."
+            )
+
+            if match_mode == "Live":
+
+                st.warning(
+                    "Live mode currently displays historical "
+                    "pre-match estimates. Current score, match minute "
+                    "and live statistics are not yet incorporated."
+                )
+
+            if st.button(
+                "Analyze Match",
+                type="primary",
+                use_container_width=True,
+            ):
+
+                st.session_state.prediction_error = None
+                st.session_state.prediction_result = None
+                st.session_state.prediction_fixture_id = None
+
+                try:
+
+                    with st.spinner(
+                        "Analyzing historical team performance..."
+                    ):
+
+                        result = analyze_fixture(
+                            home_team=home_team,
+                            away_team=away_team,
+                            kickoff_date=kickoff_date,
+                        )
+
+                        st.session_state.prediction_result = result
+                        st.session_state.prediction_fixture_id = fixture_id
+
+                except Exception as error:
+
+                    st.session_state.prediction_error = str(error)
+
+            if st.session_state.prediction_error:
+
+                st.error(
+                    "Analysis failed: "
+                    + st.session_state.prediction_error
+                )
 
             result = st.session_state.prediction_result
 
-            st.success("Expected-count predictions generated.")
+            if (
+                result is not None
+                and st.session_state.prediction_fixture_id == fixture_id
+            ):
 
-            col1, col2 = st.columns(2)
+                st.divider()
 
-            col1.metric(
-                "Home previous matches",
-                result["home_previous_matches"],
-            )
+                st.subheader("Analysis overview")
 
-            col2.metric(
-                "Away previous matches",
-                result["away_previous_matches"],
-            )
+                col1, col2, col3 = st.columns(3)
 
-            # ==========================================
-            # PROBABILITIES AND FAIR ODDS
-            # ==========================================
-
-            st.subheader("Probabilities and fair odds — all 12 markets")
-
-            st.caption(
-                "Choose a betting line for each market. "
-                "Probabilities use a Poisson or Negative Binomial "
-                "distribution. These are preliminary estimates and "
-                "still require calibration testing."
-            )
-
-            probability_rows = []
-
-            distribution_params = (
-                st.session_state.training_result.get(
-                    "distribution_params", {}
+                col1.metric(
+                    "Historical matches in database",
+                    result.get("historical_matches_in_database", 0),
                 )
-            )
 
-            for target, prediction in result["predictions"].items():
+                col2.metric(
+                    "Data reliability",
+                    result.get("reliability", "Unknown"),
+                )
 
-                expected = prediction.get("expected_value")
-                params = distribution_params.get(target)
+                col3.metric(
+                    "Analysis date",
+                    result.get("kickoff_date", kickoff_date),
+                )
 
-                if (
-                    prediction.get("status") != "predicted"
-                    or expected is None
-                    or params is None
-                ):
+                st.caption(
+                    "Reliability is based on the available recent "
+                    "corners samples. It is not a measure of proven "
+                    "prediction accuracy."
+                )
+
+                # ------------------------------------------
+                # EXPECTED COUNTS
+                # ------------------------------------------
+
+                st.divider()
+                st.subheader("Expected match statistics")
+
+                predictions = result.get("predictions", {})
+
+                expected_rows = []
+
+                market_order = [
+                    "corners_full_total",
+                    "corners_full_home",
+                    "corners_full_away",
+                    "corners_first_half_total",
+                    "corners_first_half_home",
+                    "corners_first_half_away",
+                    "yellow_cards_full_total",
+                    "yellow_cards_full_home",
+                    "yellow_cards_full_away",
+                    "yellow_cards_first_half_total",
+                    "yellow_cards_first_half_home",
+                    "yellow_cards_first_half_away",
+                ]
+
+                for target in market_order:
+
+                    prediction = predictions.get(target, {})
+
+                    expected_rows.append({
+                        "Market": market_label(target),
+                        "Expected count": format_expected(
+                            prediction.get("expected")
+                        ),
+                        "Status": prediction.get(
+                            "status",
+                            "Unavailable",
+                        ),
+                        "Home sample": prediction.get(
+                            "sample_home",
+                            0,
+                        ),
+                        "Away sample": prediction.get(
+                            "sample_away",
+                            0,
+                        ),
+                    })
+
+                st.dataframe(
+                    expected_rows,
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
+                # ------------------------------------------
+                # OVER / UNDER PROBABILITIES
+                # ------------------------------------------
+
+                st.divider()
+
+                st.subheader("Over / Under probabilities")
+
+                st.write(
+                    "Choose a line for each market. Probabilities "
+                    "are calculated from the statistical distribution "
+                    "estimated by the engine."
+                )
+
+                st.caption(
+                    "For example, at 9.5 corners, Over means 10 or "
+                    "more corners and Under means 9 or fewer. "
+                    "These are estimates, not guaranteed outcomes."
+                )
+
+                probability_rows = []
+
+                for target in market_order:
+
+                    prediction = predictions.get(target, {})
+
+                    expected = prediction.get("expected")
+                    alpha = prediction.get("alpha", 0.0)
+
+                    if (
+                        prediction.get("status") != "calculated"
+                        or expected is None
+                    ):
+
+                        probability_rows.append({
+                            "Market": market_label(target),
+                            "Expected": "Unavailable",
+                            "Line": "—",
+                            "Over": "Unavailable",
+                            "Under": "Unavailable",
+                            "Distribution": "—",
+                        })
+
+                        continue
+
+                    default_line = max(
+                        0.5,
+                        float(int(float(expected))) + 0.5,
+                    )
+
+                    line = st.number_input(
+                        f"{market_label(target)} — line",
+                        min_value=0.5,
+                        max_value=40.5,
+                        value=float(default_line),
+                        step=0.5,
+                        key=f"stat_line_{fixture_id}_{target}",
+                    )
+
+                    calculated = market_probabilities(
+                        expected=float(expected),
+                        alpha=float(alpha),
+                        line=float(line),
+                    )
 
                     probability_rows.append({
                         "Market": market_label(target),
-                        "Expected count": expected,
-                        "Line": "—",
-                        "Over probability": "Unavailable",
-                        "Over fair odds": "—",
-                        "Under probability": "Unavailable",
-                        "Under fair odds": "—",
+                        "Expected": round(float(expected), 2),
+                        "Line": line,
+                        "Over": f"{calculated['over']:.1%}",
+                        "Under": f"{calculated['under']:.1%}",
+                        "Distribution": calculated["distribution"],
                     })
 
-                    continue
-
-                default_line = max(
-                    0.5,
-                    math.floor(float(expected)) + 0.5,
+                st.dataframe(
+                    probability_rows,
+                    use_container_width=True,
+                    hide_index=True,
                 )
 
-                line = st.number_input(
-                    f"{market_label(target)} — betting line",
-                    min_value=0.5,
-                    max_value=40.5,
-                    value=float(default_line),
-                    step=0.5,
-                    key=f"probability_line_{target}",
+                st.caption(
+                    "The probability distribution is currently "
+                    "estimated from historical totals. It still "
+                    "requires out-of-sample calibration testing."
                 )
 
-                calculated = calculate_market_probabilities(
-                    expected_value=float(expected),
-                    alpha=float(params.get("alpha", 0.0)),
-                    line=float(line),
+                # ------------------------------------------
+                # WARNINGS
+                # ------------------------------------------
+
+                warnings = result.get("warnings", [])
+
+                if warnings:
+
+                    st.divider()
+                    st.subheader("Data warnings")
+
+                    for warning in warnings:
+                        st.warning(warning)
+
+                # ------------------------------------------
+                # FACTOR / EVIDENCE BREAKDOWN
+                # ------------------------------------------
+
+                st.divider()
+                st.subheader("Historical evidence")
+
+                evidence = result.get("evidence", {})
+
+                if evidence:
+
+                    for evidence_key, details in evidence.items():
+
+                        readable_title = (
+                            evidence_key
+                            .replace("_", " ")
+                            .title()
+                        )
+
+                        with st.expander(readable_title):
+
+                            st.json(details)
+
+                else:
+
+                    st.info(
+                        "No detailed historical evidence could be "
+                        "calculated from the currently stored statistics."
+                    )
+
+                st.divider()
+
+                st.info(
+                    "Important: this version analyzes stored historical "
+                    "statistics. It does not yet automatically retrieve "
+                    "missing recent team matches or missing match statistics "
+                    "when you press Analyze Match."
                 )
-
-                over_probability = calculated["over_probability"]
-                under_probability = calculated["under_probability"]
-
-                probability_rows.append({
-                    "Market": market_label(target),
-                    "Expected count": round(float(expected), 2),
-                    "Line": line,
-                    "Over probability": f"{over_probability:.1%}",
-                    "Over fair odds": (
-                        round(1.0 / over_probability, 2)
-                        if over_probability > 0 else "—"
-                    ),
-                    "Under probability": f"{under_probability:.1%}",
-                    "Under fair odds": (
-                        round(1.0 / under_probability, 2)
-                        if under_probability > 0 else "—"
-                    ),
-                })
-
-            st.dataframe(
-                probability_rows,
-                use_container_width=True,
-                hide_index=True,
-            )
-
-            st.caption(
-                "Fair odds = 1 divided by estimated probability. "
-                "They exclude bookmaker margin and are not bet "
-                "recommendations. Validate calibration before staking."
-            )
-
-    st.divider()
-
-    st.subheader("Market coverage")
-
-    market_list = [
-        "Full-match total corners",
-        "Full-match home corners",
-        "Full-match away corners",
-        "First-half total corners",
-        "First-half home corners",
-        "First-half away corners",
-        "Full-match total yellow cards",
-        "Full-match home yellow cards",
-        "Full-match away yellow cards",
-        "First-half total yellow cards",
-        "First-half home yellow cards",
-        "First-half away yellow cards",
-    ]
-
-    st.dataframe(
-        [{"Market": market} for market in market_list],
-        use_container_width=True,
-        hide_index=True,
-    )
 
 
 # ==================================================
-# DATA & MODELS TAB
+# DATA & STATISTICS TAB
 # ==================================================
 
 with data_tab:
 
-    st.subheader("Data and model status")
+    st.subheader("Database status")
 
     database_summary = get_database_summary()
 
@@ -877,6 +1062,10 @@ with data_tab:
 
     st.divider()
 
+    # ------------------------------------------
+    # API STATUS
+    # ------------------------------------------
+
     st.subheader("API connection")
 
     if api_key_configured:
@@ -885,30 +1074,33 @@ with data_tab:
         st.warning("GOAL API key has not been configured.")
 
     st.caption(
-        "A configured key does not guarantee that every endpoint "
-        "or data type is available on your subscription."
+        "A configured key does not guarantee that every endpoint, "
+        "competition or statistics type is available."
     )
 
     st.divider()
 
-    # HISTORICAL DATA SYNC
+    # ------------------------------------------
+    # HISTORICAL SYNC
+    # ------------------------------------------
 
     st.subheader("Today's Teams — Historical Statistics Sync")
 
     st.write(
-        "Collect missing statistics from the previous 8 completed "
-        "matches of each team playing today."
+        "Collect missing statistics from the previous completed "
+        "matches of teams playing in the currently loaded fixtures."
     )
 
     st.info(
-        "First fetch today's fixtures in the Fixtures tab. "
-        "This sync uses matches already stored in your database; "
-        "it does not import a broad historical date range."
+        "First fetch fixtures in the Fixtures tab. "
+        "This sync uses matches already stored in your database "
+        "to identify previous matches. It does not import a broad "
+        "historical date range."
     )
 
     st.warning(
-        "API safety limit: maximum 200 requests and 60 inspected "
-        "matches per run. Existing cached responses are reused."
+        "Current API safety limits: maximum 200 requests and "
+        "60 inspected matches per run. Cached responses may be reused."
     )
 
     if st.button(
@@ -922,9 +1114,11 @@ with data_tab:
         st.session_state.sync_report = None
 
         try:
+
             with st.spinner(
-                "Checking today's teams and collecting missing statistics..."
+                "Checking teams and collecting missing statistics..."
             ):
+
                 api_client = client_from_streamlit_secrets()
 
                 report = sync_todays_fixture_history(
@@ -937,9 +1131,11 @@ with data_tab:
                 st.session_state.sync_report = report
 
         except Exception as error:
+
             st.session_state.sync_error = str(error)
 
     if st.session_state.sync_error:
+
         st.error(
             "Historical synchronization failed: "
             + st.session_state.sync_error
@@ -950,10 +1146,10 @@ with data_tab:
         report = st.session_state.sync_report
 
         if report.get("success"):
-            st.success("Today's team history sync completed.")
+            st.success("Historical synchronization finished.")
         else:
             st.warning(
-                "Sync finished with errors, missing fixtures, "
+                "Sync finished with errors, missing data, "
                 "or an exhausted request budget."
             )
 
@@ -962,9 +1158,13 @@ with data_tab:
             language="text",
         )
 
-    # HISTORICAL DATA COVERAGE
+    st.divider()
 
-    st.subheader("Historical data coverage")
+    # ------------------------------------------
+    # STATISTICS COVERAGE
+    # ------------------------------------------
+
+    st.subheader("Historical statistics coverage")
 
     dataset_summary = get_dataset_summary()
 
@@ -989,135 +1189,36 @@ with data_tab:
         hide_index=True,
     )
 
-    st.divider()
-
-    # MODEL TRAINING
-
-    st.subheader("Model training")
-
-    st.write(
-        "Train separate models for each of the 12 "
-        "corners and yellow-card markets."
+    st.caption(
+        "A match stored in the database is not necessarily a match "
+        "with usable corners or yellow-card statistics. Check the "
+        "available-record counts before relying on a prediction."
     )
 
-    if st.button(
-        "Train / refresh models",
-        type="primary",
-        use_container_width=True,
-    ):
+    st.divider()
 
-        st.session_state.training_error = None
+    # ------------------------------------------
+    # DATA LIMITATIONS
+    # ------------------------------------------
 
-        try:
+    st.subheader("Current analysis limitations")
 
-            with st.spinner(
-                "Building features and training models..."
-            ):
-
-                st.session_state.training_result = train_models()
-
-                st.session_state.prediction_result = None
-
-        except Exception as error:
-
-            st.session_state.training_result = None
-            st.session_state.training_error = str(error)
-
-    if st.session_state.training_error:
-
-        st.error(
-            "Model training failed: "
-            + st.session_state.training_error
-        )
-
-    if st.session_state.training_result is not None:
-
-        result = st.session_state.training_result
-        summary = get_model_summary(result)
-
-        st.success("Training process completed.")
-
-        col1, col2, col3 = st.columns(3)
-
-        col1.metric(
-            "Completed matches",
-            summary["completed_matches"],
-        )
-
-        col2.metric(
-            "Markets trained",
-            summary["markets_trained"],
-        )
-
-        col3.metric(
-            "Markets beating baseline",
-            summary["markets_beating_baseline"],
-        )
-
-        st.divider()
-
-        st.subheader("Market evaluation report")
-
-        report_rows = []
-
-        for target, report in result.get("reports", {}).items():
-
-            status = report.get("status")
-
-            if status == "trained":
-
-                usable_rows = (
-                    report.get("training_rows", 0)
-                    + report.get("testing_rows", 0)
-                )
-
-                model_mae = report.get("mae")
-                baseline_mae = report.get("baseline_mae")
-
-                beats_baseline = (
-                    "Yes" if report.get("beats_baseline") else "No"
-                )
-
-                training_rows = report.get("training_rows")
-                testing_rows = report.get("testing_rows")
-
-            else:
-
-                usable_rows = report.get("training_rows", 0)
-                model_mae = None
-                baseline_mae = None
-                beats_baseline = "Not evaluated"
-                training_rows = None
-                testing_rows = None
-
-            report_rows.append({
-                "Market": market_label(target),
-                "Status": status,
-                "Usable rows": usable_rows,
-                "Training rows": training_rows,
-                "Testing rows": testing_rows,
-                "Model MAE": model_mae,
-                "Baseline MAE": baseline_mae,
-                "Beats baseline": beats_baseline,
-            })
-
-        st.dataframe(
-            report_rows,
-            use_container_width=True,
-            hide_index=True,
-        )
-
-        st.caption(
-            "MAE means Mean Absolute Error. Lower is better. "
-            "Beating the baseline is an initial comparison, "
-            "not proof of profitable predictions."
-        )
-
-        st.info(
-            "Models are held in Streamlit session memory. "
-            "They are not permanently saved and may need to be "
-            "trained again after a restart."
-        )
+    st.markdown(
+        """
+        - Predictions use only historical statistics already saved
+          in the local database.
+        - Missing statistics are not treated as zero.
+        - Matches dated on or after the selected fixture date are excluded.
+        - Recent form and home/away splits are calculated from available
+          historical observations.
+        - Head-to-head results are shown as evidence, not added as an
+          independent adjustment to expected values.
+        - Referee, injuries, lineups, weather, possession and tactical
+          information are not included unless reliable data collection
+          is added for them.
+        - Probability estimates have not yet been proven calibrated.
+        """
+    )
 
 
 # ==================================================
@@ -1127,7 +1228,7 @@ with data_tab:
 st.divider()
 
 st.caption(
-    "Corners & Cards Edge · Model development build"
+    "Corners & Cards Edge · Statistical analysis build"
 )
 
 
@@ -1136,6 +1237,7 @@ st.caption(
 # ==================================================
 
 st.divider()
+
 st.header("API Response Diagnostic")
 
 st.write(
