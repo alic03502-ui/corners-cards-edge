@@ -1,5 +1,5 @@
 import streamlit as st
-from datetime import date, timedelta
+from datetime import date
 import math
 
 from probability_engine import calculate_market_probabilities
@@ -7,7 +7,7 @@ from api_client import client_from_streamlit_secrets
 from data_manager import get_database_summary, get_historical_matches
 from dataset_builder import get_dataset_summary
 from model_trainer import train_models, get_model_summary
-from historical_sync import sync_historical_data, format_sync_report
+from historical_sync import sync_todays_fixture_history, format_sync_report
 from prediction_engine import predict_fixture
 
 
@@ -817,100 +817,74 @@ with data_tab:
 
     # HISTORICAL DATA SYNC
 
-    st.subheader("Historical Data Sync")
+st.subheader("Today's Teams — Historical Statistics Sync")
 
-    st.write(
-        "Import completed matches and collect their full-match "
-        "and first-half corner and yellow-card statistics."
-    )
+st.write(
+    "Collect missing statistics from the previous 8 completed "
+    "matches of each team playing today."
+)
 
-    st.warning(
-        "Synchronization makes real API requests. "
-        "The hard request budget is 200 API requests per run."
-    )
+st.info(
+    "First fetch today's fixtures in the Fixtures tab. "
+    "This sync uses matches already stored in your database; "
+    "it does not import a broad historical date range."
+)
 
-    default_end = date.today()
-    default_start = default_end - timedelta(days=30)
+st.warning(
+    "API safety limit: maximum 200 requests and 60 inspected "
+    "matches per run. Existing cached responses are reused."
+)
 
-    selected_dates = st.date_input(
-        "Historical date range",
-        value=(default_start, default_end),
-        key="historical_sync_dates",
-    )
+if st.button(
+    "Sync Today's Teams' Previous 8 Matches",
+    type="primary",
+    use_container_width=True,
+    disabled=not api_key_configured,
+):
 
-    if isinstance(selected_dates, (tuple, list)) and len(selected_dates) == 2:
-        sync_start, sync_end = selected_dates
-    else:
-        sync_start = None
-        sync_end = None
+    st.session_state.sync_error = None
+    st.session_state.sync_report = None
 
-    st.caption(
-        "Hard safety limit: maximum 200 API requests per sync "
-        "and maximum 60 inspected fixtures. Cached responses "
-        "are reused without consuming API requests."
-    )
+    try:
+        with st.spinner(
+            "Checking today's teams and collecting missing statistics..."
+        ):
+            api_client = client_from_streamlit_secrets()
 
-    if st.button(
-        "Start Historical Data Sync",
-        type="primary",
-        use_container_width=True,
-        disabled=(
-            not api_key_configured
-            or sync_start is None
-            or sync_end is None
-            or sync_start > sync_end
-        ),
-    ):
-
-        st.session_state.sync_error = None
-        st.session_state.sync_report = None
-
-        try:
-            with st.spinner(
-                "Importing matches and collecting statistics..."
-            ):
-                api_client = client_from_streamlit_secrets()
-
-                report = sync_historical_data(
-                    api_client=api_client,
-                    date_from=sync_start.isoformat(),
-                    date_to=sync_end.isoformat(),
-                    page_size=100,
-                    max_pages=6,
-                    target_per_market=150,
-                    max_inspect_fixtures=60,
-                )
-
-                st.session_state.sync_report = report
-
-        except Exception as error:
-            st.session_state.sync_error = str(error)
-
-    if st.session_state.sync_error:
-
-        st.error(
-            "Historical synchronization failed: "
-            + st.session_state.sync_error
-        )
-
-    if st.session_state.sync_report is not None:
-
-        report = st.session_state.sync_report
-
-        if report.get("success"):
-            st.success("Historical synchronization completed.")
-        else:
-            st.warning(
-                "Synchronization finished with errors "
-                "or incomplete results."
+            report = sync_todays_fixture_history(
+                api_client=api_client,
+                fixtures=st.session_state.api_fixtures,
+                matches_per_team=8,
+                max_inspect_fixtures=60,
             )
 
-        st.code(
-            format_sync_report(report),
-            language="text",
+            st.session_state.sync_report = report
+
+    except Exception as error:
+        st.session_state.sync_error = str(error)
+
+if st.session_state.sync_error:
+    st.error(
+        "Historical synchronization failed: "
+        + st.session_state.sync_error
+    )
+
+if st.session_state.sync_report is not None:
+
+    report = st.session_state.sync_report
+
+    if report.get("success"):
+        st.success("Today's team history sync completed.")
+    else:
+        st.warning(
+            "Sync finished with errors, missing fixtures, "
+            "or an exhausted request budget."
         )
 
-    st.divider()
+    st.code(
+        format_sync_report(report),
+        language="text",
+    )
 
     # HISTORICAL DATA COVERAGE
 
