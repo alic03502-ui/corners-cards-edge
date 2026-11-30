@@ -1,7 +1,5 @@
 
-"""Collect corners and yellow cards with optional fresh API requests."""
-
-from typing import Any, Dict, List
+"""Collect corners and yellow cards from GOAL API."""
 
 from api_client import GoalAPIError
 from data_manager import save_statistics
@@ -9,11 +7,7 @@ from raw_response_store import (
     get_raw_api_response,
     save_raw_api_response,
 )
-from data_processor import (
-    count_yellow_cards,
-    extract_statistics,
-    extract_yellow_cards_from_events,
-)
+from data_processor import extract_statistics
 
 
 class StatisticsCollector:
@@ -56,207 +50,107 @@ class StatisticsCollector:
 
         return list(unique.values())
 
+    def _get_cards_payload(self, fixture_id, force_refresh=False):
+        if not force_refresh:
+            cached = get_raw_api_response(
+                fixture_id, "full", "cards"
+            )
+            if cached is not None:
+                return cached
+
+        payload = self.api.get_fixture_cards(fixture_id)
+
+        save_raw_api_response(
+            fixture_id, "full", "cards", payload
+        )
+
+        return payload
+
     @staticmethod
-    def _extract_card_records(events_payload, period):
-        identified = extract_yellow_cards_from_events(
-            events_payload
-        )
+    def _get_card_list(payload):
+        if isinstance(payload, list):
+            return payload
 
-        if not identified:
-            return []
+        if not isinstance(payload, dict):
+            return None
 
-        counts = count_yellow_cards(
-            events_payload,
-            period=period,
-        )
+        if isinstance(payload.get("cards"), list):
+            return payload["cards"]
 
-        if counts["home"] is None or counts["away"] is None:
-            return []
+        data = payload.get("data")
 
-        return [{
+        if isinstance(data, list):
+            return data
+
+        if isinstance(data, dict):
+            if isinstance(data.get("cards"), list):
+                return data["cards"]
+
+        return None
+
+    @staticmethod
+    def _minute(value):
+        if value is None:
+            return None
+
+        # Handles values such as 45, "45", and "45+2".
+        import re
+
+        match = re.search(r"\d+", str(value))
+
+        if not match:
+            return None
+
+        return int(match.group())
+
+    @classmethod
+    def _count_cards(cls, payload, period):
+        cards = cls._get_card_list(payload)
+
+        if cards is None:
+            return None
+
+        home = 0
+        away = 0
+
+        for card in cards:
+            if not isinstance(card, dict):
+                continue
+
+            card_type = str(card.get("card") or "").lower()
+
+            if "yellow" not in card_type or "red" in card_type:
+                continue
+
+            home_fault = card.get("homeFault")
+            away_fault = card.get("awayFault")
+
+            if bool(home_fault) == bool(away_fault):
+                return None
+
+            minute = cls._minute(
+                card.get("timeNum", card.get("time"))
+            )
+
+            if period == "first_half":
+                if minute is None:
+                    return None
+
+                if minute > 45:
+                    continue
+
+            if home_fault:
+                home += 1
+            else:
+                away += 1
+
+        return {
             "name": "yellow_cards",
-            "home": counts["home"],
-            "away": counts["away"],
-        }]
-
-    def _get_statistics_payload(
-        self,
-        fixture_id,
-        period,
-        force_refresh=False,
-    ):
-        if not force_refresh:
-            cached = get_raw_api_response(
-                fixture_id, period, "statistics"
-            )
-
-            if cached is not None:
-                return cached, True
-
-        payload = self.api.get_fixture_statistics(
-            fixture_id,
-            half=self.PERIODS[period],
-        )
-
-        save_raw_api_response(
-            fixture_id, period, "statistics", payload
-        )
-
-        return payload, False
-
-    def _get_events_payload(
-        self,
-        fixture_id,
-        force_refresh=False,
-    ):
-        if not force_refresh:
-            cached = get_raw_api_response(
-                fixture_id, "full", "events"
-            )
-
-            if cached is not None:
-                return cached, True
-
-        payload = self.api.get_fixture_events(fixture_id)
-
-        save_raw_api_response(
-            fixture_id, "full", "events", payload
-        )
-
-        return payload, False
-
-    def collect_period(
-        self,
-        fixture_id,
-        period,
-        events_cache,
-        force_refresh=False,
-    ):
-        report = {
-            "fixture_id": str(fixture_id),
-            "period": period,
-            "statistics_received": False,
-            "statistics_cache_used": False,
-            "events_cache_used": False,
-            "corners_saved": False,
-            "yellow_cards_saved": False,
-            "events_fallback_used": False,
-            "errors": [],
+            "home": home,
+            "away": away,
         }
 
-        if period not in self.PERIODS:
-            report["errors"].append(
-                f"Unsupported period: {period}"
-            )
-            return report
-
-        statistic_records = []
-
-        try:
-            payload, cache_used = self._get_statistics_payload(
-                str(fixture_id),
-                period,
-                force_refresh=force_refresh,
-            )
-
-            report["statistics_received"] = True
-            report["statistics_cache_used"] = cache_used
-
-            statistic_records = self._extract_statistic_records(
-                payload, period
-            )
-
-            if statistic_records:
-                save_statistics(
-                    fixture_id=str(fixture_id),
-                    period=period,
-                    statistics=statistic_records,
-                )
-
-                saved = {
-                    item["name"] for item in statistic_records
-                }
-
-                report["corners_saved"] = "corners" in saved
-
-                report["yellow_cards_saved"] = (
-                    "yellow_cards" in saved
-                    and any(
-                        item["name"] == "yellow_cards"
-                        and item["home"] is not None
-                        and item["away"] is not None
-                        for item in statistic_records
-                    )
-                )
-
-        except GoalAPIError as exc:
-            report["errors"].append(
-                f"Statistics API error: {exc}"
-            )
-        except Exception as exc:
-            report["errors"].append(
-                f"Statistics error: {exc}"
-            )
-
-        has_complete_cards = any(
-            item.get("name") == "yellow_cards"
-            and item.get("home") is not None
-            and item.get("away") is not None
-            for item in statistic_records
-        )
-
-        if not has_complete_cards:
-            report["events_fallback_used"] = True
-
-            try:
-                if not events_cache.get("loaded"):
-                    events_payload, cache_used = (
-                        self._get_events_payload(
-                            str(fixture_id),
-                            force_refresh=force_refresh,
-                        )
-                    )
-
-                    events_cache["payload"] = events_payload
-                    events_cache["loaded"] = True
-                    events_cache["cache_used"] = cache_used
-                else:
-                    events_payload = events_cache.get("payload")
-                    cache_used = events_cache.get(
-                        "cache_used", False
-                    )
-
-                report["events_cache_used"] = cache_used
-
-                if events_payload is not None:
-                    card_records = self._extract_card_records(
-                        events_payload, period
-                    )
-
-                    if card_records:
-                        save_statistics(
-                            fixture_id=str(fixture_id),
-                            period=period,
-                            statistics=card_records,
-                        )
-                        report["yellow_cards_saved"] = True
-
-            except GoalAPIError as exc:
-                report["errors"].append(
-                    f"Events API error: {exc}"
-                )
-            except Exception as exc:
-                report["errors"].append(
-                    f"Events error: {exc}"
-                )
-
-        return report
-
-    def collect_fixture(
-        self,
-        fixture_id,
-        force_refresh=False,
-    ):
+    def collect_fixture(self, fixture_id, force_refresh=False):
         if not fixture_id:
             return {
                 "success": False,
@@ -265,11 +159,6 @@ class StatisticsCollector:
                 "errors": ["fixture_id is required."],
             }
 
-        events_cache = {
-            "loaded": False,
-            "payload": None,
-        }
-
         report = {
             "success": True,
             "fixture_id": str(fixture_id),
@@ -277,18 +166,111 @@ class StatisticsCollector:
             "errors": [],
         }
 
-        for period in ("full", "first_half"):
-            result = self.collect_period(
-                str(fixture_id),
-                period,
-                events_cache,
-                force_refresh=force_refresh,
-            )
+        cards_payload = None
+        cards_loaded = False
 
-            report["periods"][period] = result
-            report["errors"].extend(result["errors"])
+        for period in ("full", "first_half"):
+            period_report = {
+                "fixture_id": str(fixture_id),
+                "period": period,
+                "statistics_received": False,
+                "corners_saved": False,
+                "yellow_cards_saved": False,
+                "cards_endpoint_used": False,
+                "errors": [],
+            }
+
+            # Collect normal statistics, including corners.
+            try:
+                cached = None
+
+                if not force_refresh:
+                    cached = get_raw_api_response(
+                        str(fixture_id), period, "statistics"
+                    )
+
+                if cached is not None:
+                    statistics_payload = cached
+                else:
+                    statistics_payload = (
+                        self.api.get_fixture_statistics(
+                            str(fixture_id),
+                            half=self.PERIODS[period],
+                        )
+                    )
+
+                    save_raw_api_response(
+                        str(fixture_id),
+                        period,
+                        "statistics",
+                        statistics_payload,
+                    )
+
+                period_report["statistics_received"] = True
+
+                records = self._extract_statistic_records(
+                    statistics_payload, period
+                )
+
+                if records:
+                    save_statistics(
+                        fixture_id=str(fixture_id),
+                        period=period,
+                        statistics=records,
+                    )
+
+                    period_report["corners_saved"] = any(
+                        item["name"] == "corners"
+                        and item["home"] is not None
+                        and item["away"] is not None
+                        for item in records
+                    )
+
+                    period_report["yellow_cards_saved"] = any(
+                        item["name"] == "yellow_cards"
+                        and item["home"] is not None
+                        and item["away"] is not None
+                        for item in records
+                    )
+
+            except Exception as exc:
+                period_report["errors"].append(
+                    f"Statistics error: {exc}"
+                )
+
+            # Use the dedicated cards endpoint if card data is missing.
+            if not period_report["yellow_cards_saved"]:
+                try:
+                    if not cards_loaded:
+                        cards_payload = self._get_cards_payload(
+                            str(fixture_id),
+                            force_refresh=force_refresh,
+                        )
+                        cards_loaded = True
+
+                    period_report["cards_endpoint_used"] = True
+
+                    card_record = self._count_cards(
+                        cards_payload, period
+                    )
+
+                    if card_record is not None:
+                        save_statistics(
+                            fixture_id=str(fixture_id),
+                            period=period,
+                            statistics=[card_record],
+                        )
+
+                        period_report["yellow_cards_saved"] = True
+
+                except Exception as exc:
+                    period_report["errors"].append(
+                        f"Cards API error: {exc}"
+                    )
+
+            report["periods"][period] = period_report
+            report["errors"].extend(period_report["errors"])
 
         report["success"] = not report["errors"]
-
         return report
     
