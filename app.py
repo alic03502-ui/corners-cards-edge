@@ -1,3 +1,4 @@
+
 import streamlit as st
 from datetime import date
 
@@ -11,6 +12,7 @@ from data_manager import (
 from statistical_engine import analyze_fixture, market_probabilities
 from live_engine import render_live_section
 from outcome_markets import outcome_probabilities, render_outcome_table
+from backtest_engine import run_backtest
 
 
 st.set_page_config(
@@ -39,6 +41,7 @@ DEFAULTS = {
     "history_report": None,
     "analysis_error": None,
     "analysis_fixture_id": None,
+    "backtest_result": None,
 }
 
 for key, value in DEFAULTS.items():
@@ -695,7 +698,7 @@ if (
     )
 
     # -----------------------------------------------------
-    # EXISTING OVER / UNDER MARKETS
+    # OVER / UNDER MARKETS
     # -----------------------------------------------------
 
     st.subheader("Over / Under probability")
@@ -804,7 +807,7 @@ if (
         )
 
     # -----------------------------------------------------
-    # NEW 1X2 / DOUBLE CHANCE MARKETS
+    # 1X2 / DOUBLE CHANCE MARKETS
     # -----------------------------------------------------
 
     st.divider()
@@ -929,6 +932,106 @@ if coverage:
 
 else:
     st.info("No coverage information is available yet.")
+
+
+# =========================================================
+# HISTORICAL MODEL BACKTESTING
+# =========================================================
+
+st.divider()
+st.header("5. Historical model backtesting")
+
+st.write(
+    "Test the current prediction calculations against completed "
+    "historical matches. Each match is evaluated using only "
+    "data from earlier dates."
+)
+
+st.caption(
+    "This evaluates historical performance. It does not train "
+    "the model or guarantee future accuracy."
+)
+
+if st.button(
+    "Run historical backtest",
+    type="primary",
+    use_container_width=True,
+):
+    try:
+        with st.spinner(
+            "Running chronological backtest. This may take a moment..."
+        ):
+            backtest_result = run_backtest()
+
+        st.session_state["backtest_result"] = backtest_result
+
+    except Exception as error:
+        st.session_state["backtest_result"] = {
+            "success": False,
+            "message": str(error),
+            "markets": {},
+        }
+
+result = st.session_state.get("backtest_result")
+
+if result:
+    if not result.get("success"):
+        st.warning(
+            result.get("message", "Backtest could not run.")
+        )
+
+    else:
+        st.success(
+            result.get("message", "Backtest completed.")
+        )
+
+        summary_cols = st.columns(3)
+
+        summary_cols[0].metric(
+            "Historical matches loaded",
+            result.get("matches_loaded", 0),
+        )
+
+        summary_cols[1].metric(
+            "Predictions tested",
+            result.get("predictions_tested", 0),
+        )
+
+        summary_cols[2].metric(
+            "Candidate matches",
+            result.get("candidate_matches", 0),
+        )
+
+        rows = []
+
+        for key, item in result.get("markets", {}).items():
+            rows.append({
+                "Market": (
+                    f"{item['metric'].replace('_', ' ').title()} · "
+                    f"{item['period'].replace('_', ' ').title()}"
+                ),
+                "Tested": item.get("tested", 0),
+                "Skipped": item.get("skipped", 0),
+                "Home MAE": item.get("home_mae"),
+                "Away MAE": item.get("away_mae"),
+                "Total MAE": item.get("total_mae"),
+                "1X2 accuracy (%)": item.get("1x2_accuracy"),
+                "1X2 Brier": item.get("1x2_brier"),
+            })
+
+        if rows:
+            st.dataframe(
+                rows,
+                use_container_width=True,
+                hide_index=True,
+            )
+
+        st.caption(
+            "MAE: average absolute prediction error; lower is better. "
+            "1X2 accuracy: percentage of most-likely outcomes that matched. "
+            "Brier score: probability error; lower is better. "
+            "Small test samples should not be treated as reliable evidence."
+        )
 
 
 # =========================================================
