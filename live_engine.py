@@ -1217,4 +1217,4 @@ def render_live_section():
         )
 
 
-# End of live section      
+# End of live section
