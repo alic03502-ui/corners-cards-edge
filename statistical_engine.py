@@ -1,4 +1,3 @@
-
 """Statistical prediction engine for corners and yellow cards.
 
 Uses team-specific historical data when available.
@@ -35,8 +34,6 @@ def _team_key(value):
         str(value or "").strip().lower(),
     )
 
-    # Remove common club-name suffixes/prefixes that often
-    # differ between fixture and historical API responses.
     text = re.sub(
         r"\b(fc|cf|sc|afc|club)\b",
         "",
@@ -757,4 +754,4 @@ def analyze_fixture(
         "predictions": predictions,
         "evidence": evidence,
         "warnings": warnings,
-    }
+    }       
