@@ -134,4 +134,4 @@ def render_outcome_table(probabilities, st):
         columns[index % 3].metric(
             label,
             f"{probabilities[label] * 100:.1f}%",
-        )
+                    )
