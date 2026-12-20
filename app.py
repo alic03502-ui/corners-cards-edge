@@ -972,4 +972,4 @@ st.caption(
     "Corners & Cards Edge · Statistical analysis only. "
     "Predictions depend on the availability and quality of "
     "historical GOAL API data."
-))
+)
