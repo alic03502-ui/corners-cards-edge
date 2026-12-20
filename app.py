@@ -1,4 +1,3 @@
-
 import streamlit as st
 from datetime import date
 
@@ -11,11 +10,8 @@ from data_manager import (
 )
 from statistical_engine import analyze_fixture, market_probabilities
 from live_engine import render_live_section
+from outcome_markets import outcome_probabilities, render_outcome_table
 
-
-# =========================================================
-# PAGE
-# =========================================================
 
 st.set_page_config(
     page_title="Corners & Cards Edge",
@@ -73,7 +69,6 @@ def first_value(data, *keys):
 
     for key in keys:
         value = data.get(key)
-
         if value is not None and value != "":
             return value
 
@@ -104,48 +99,21 @@ def normalize_fixture(item):
         return None
 
     home = first_value(
-        item,
-        "homeTeam",
-        "homeTeamName",
-        "home_team",
-        "home",
+        item, "homeTeam", "homeTeamName", "home_team", "home"
     )
-
     away = first_value(
-        item,
-        "awayTeam",
-        "awayTeamName",
-        "away_team",
-        "away",
+        item, "awayTeam", "awayTeamName", "away_team", "away"
     )
-
     fixture_id = first_value(
-        item,
-        "id",
-        "fixtureId",
-        "matchId",
+        item, "id", "fixtureId", "matchId"
     )
-
     kickoff = first_value(
-        item,
-        "kickoffUtc",
-        "matchDate",
-        "date",
-        "fixtureDate",
+        item, "kickoffUtc", "matchDate", "date", "fixtureDate"
     )
-
     league = first_value(
-        item,
-        "leagueName",
-        "league",
-        "competition",
+        item, "leagueName", "league", "competition"
     )
-
-    status = first_value(
-        item,
-        "matchStatus",
-        "status",
-    )
+    status = first_value(item, "matchStatus", "status")
 
     return {
         "fixture_id": str(fixture_id or ""),
@@ -189,7 +157,6 @@ def extract_fixture_list(payload):
 
 def fetch_all_date_fixtures(api_client, selected_date):
     endpoint = f"/fixtures/date/{selected_date.isoformat()}"
-
     page_size = 100
     max_pages = 20
 
@@ -217,10 +184,7 @@ def fetch_all_date_fixtures(api_client, selected_date):
                 continue
 
             fixture_id = first_value(
-                item,
-                "id",
-                "fixtureId",
-                "matchId",
+                item, "id", "fixtureId", "matchId"
             )
 
             if fixture_id is not None:
@@ -276,11 +240,9 @@ def display_market_name(metric, period, side):
     metric_name = (
         "Corners" if metric == "corners" else "Yellow cards"
     )
-
     period_name = (
         "Full match" if period == "full" else "First half"
     )
-
     side_name = {
         "total": "Total",
         "home": "Home team",
@@ -353,12 +315,10 @@ overview[0].metric(
     "Stored matches",
     database_summary.get("historical_matches", 0),
 )
-
 overview[1].metric(
     "Statistics records",
     database_summary.get("statistics_records", 0),
 )
-
 overview[2].metric(
     "Live snapshots",
     database_summary.get("live_snapshots", 0),
@@ -438,11 +398,8 @@ if st.session_state.fixtures_error:
 
 fixtures = st.session_state.fixtures
 
-
 if fixtures:
-    st.success(
-        f"{len(fixtures)} fixtures retrieved."
-    )
+    st.success(f"{len(fixtures)} fixtures retrieved.")
 
     st.caption(
         f"Fixture date: {st.session_state.fixtures_source}"
@@ -467,10 +424,7 @@ if fixtures:
 
     selected_id = st.selectbox(
         "Select a match",
-        options=[
-            item["fixture_id"]
-            for item in fixtures
-        ],
+        options=[item["fixture_id"] for item in fixtures],
         format_func=lambda value: fixture_label(
             next(
                 item for item in fixtures
@@ -532,7 +486,6 @@ st.divider()
 st.header("2. Collect history and analyze")
 
 selected_fixture = st.session_state.selected_fixture
-
 
 if selected_fixture is None:
     st.info("Fetch fixtures and select a match first.")
@@ -602,7 +555,6 @@ else:
                     )
 
                 st.session_state.analysis = result
-
                 st.session_state.analysis_fixture_id = (
                     selected_fixture["fixture_id"]
                 )
@@ -630,17 +582,14 @@ if (
         "Results received",
         history_report.get("results_received", 0),
     )
-
     report_cols[1].metric(
         "Matches saved",
         history_report.get("matches_saved", 0),
     )
-
     report_cols[2].metric(
         "Statistics attempted",
         history_report.get("statistics_attempted", 0),
     )
-
     report_cols[3].metric(
         "Matches with statistics",
         history_report.get("statistics_with_data", 0),
@@ -652,7 +601,6 @@ if (
         "API requests used",
         history_report.get("requests_used", 0),
     )
-
     request_cols[1].metric(
         "API requests remaining",
         history_report.get("requests_remaining", 0),
@@ -666,7 +614,6 @@ if (
         ):
             for message in errors:
                 st.warning(message)
-
     else:
         st.success(
             "The history collection completed without reported errors."
@@ -685,7 +632,6 @@ if st.session_state.analysis_error:
 
 
 analysis = st.session_state.analysis
-
 
 if (
     analysis
@@ -722,9 +668,7 @@ if (
                     period_value,
                     side,
                 )
-
                 item = predictions.get(key, {})
-                expected = item.get("expected")
 
                 rows.append({
                     "Market": display_market_name(
@@ -732,7 +676,9 @@ if (
                         period_value,
                         side,
                     ),
-                    "Expected": show_expected(expected),
+                    "Expected": show_expected(
+                        item.get("expected")
+                    ),
                     "Status": (
                         "Calculated"
                         if item.get("status") == "calculated"
@@ -747,6 +693,10 @@ if (
         use_container_width=True,
         hide_index=True,
     )
+
+    # -----------------------------------------------------
+    # EXISTING OVER / UNDER MARKETS
+    # -----------------------------------------------------
 
     st.subheader("Over / Under probability")
 
@@ -792,11 +742,7 @@ if (
         side_value,
     )
 
-    selected_prediction = predictions.get(
-        selected_key,
-        {},
-    )
-
+    selected_prediction = predictions.get(selected_key, {})
     expected = selected_prediction.get("expected")
 
     if (
@@ -812,6 +758,7 @@ if (
                 else 3.5
             ),
             step=0.5,
+            key="prematch_over_under_line",
         )
 
         try:
@@ -829,12 +776,10 @@ if (
                 "Expected count",
                 f"{float(expected):.2f}",
             )
-
             prob_cols[1].metric(
                 "Over probability",
                 f"{probabilities['over'] * 100:.1f}%",
             )
-
             prob_cols[2].metric(
                 "Under probability",
                 f"{probabilities['under'] * 100:.1f}%",
@@ -858,6 +803,68 @@ if (
             "are not treated as zero."
         )
 
+    # -----------------------------------------------------
+    # NEW 1X2 / DOUBLE CHANCE MARKETS
+    # -----------------------------------------------------
+
+    st.divider()
+    st.subheader("1X2 / Double Chance probabilities")
+
+    st.caption(
+        "1 = Home team has more. X = Equal count. "
+        "2 = Away team has more. Double Chance combines these outcomes."
+    )
+
+    for metric in ("corners", "yellow_cards"):
+        metric_label = (
+            "Corners" if metric == "corners" else "Yellow cards"
+        )
+
+        st.markdown(f"### {metric_label}")
+
+        for period in ("full", "first_half"):
+            period_label = (
+                "Full match" if period == "full" else "First half"
+            )
+
+            home_item = predictions.get(
+                f"{metric}_{period}_home", {}
+            )
+            away_item = predictions.get(
+                f"{metric}_{period}_away", {}
+            )
+
+            st.markdown(f"**{period_label}**")
+
+            if (
+                home_item.get("status") != "calculated"
+                or away_item.get("status") != "calculated"
+                or home_item.get("expected") is None
+                or away_item.get("expected") is None
+            ):
+                st.warning(
+                    f"Insufficient historical data for "
+                    f"{metric_label} · {period_label}."
+                )
+                continue
+
+            alpha = max(
+                float(home_item.get("alpha") or 0),
+                float(away_item.get("alpha") or 0),
+            )
+
+            probabilities = outcome_probabilities(
+                home_mean=home_item["expected"],
+                away_mean=away_item["expected"],
+                alpha=alpha,
+            )
+
+            render_outcome_table(probabilities, st)
+
+    # -----------------------------------------------------
+    # WARNINGS AND EVIDENCE
+    # -----------------------------------------------------
+
     warnings = analysis.get("warnings", [])
 
     if warnings:
@@ -871,7 +878,6 @@ if (
 
         if evidence:
             st.json(evidence)
-
         else:
             st.info(
                 "The statistical engine did not find enough "
@@ -891,7 +897,6 @@ st.caption(
     "for each metric and period. A low percentage means predictions "
     "may be unavailable or based on a small sample."
 )
-
 
 if coverage:
     coverage_rows = []
@@ -949,7 +954,6 @@ with st.expander("Recently stored historical matches"):
                 use_container_width=True,
                 hide_index=True,
             )
-
         else:
             st.info("No historical matches are stored yet.")
 
